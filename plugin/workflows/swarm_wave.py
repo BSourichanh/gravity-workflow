@@ -13,11 +13,17 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 WAVE_PLAN_SCHEMA_VERSION = "wave_plan_v1"
 BLOCKED_TASK_STATUSES = frozenset({"draft", "done", "archived", "cancelled"})
 MAX_BUILDER_BRIEF_CHARS = 700
+DEFAULT_DIFF_CONTEXT_LINES = 6
 DEFAULT_EXECUTION_ENGINE = "swarm"
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _COMPACT_HYGIENE = (
-    "Hygiène: WaitMsBeforeAsync=10000, NotificationTimeoutSeconds=180, "
-    "PS ';', EndLine>=StartLine, 0 git commit/push/tag."
+    "0 Spec/racine; fenêtré StartLine/EndLine (CHANGELOG L1..40); "
+    "batch read->edit->vérif; WaitMsBeforeAsync=10000, "
+    "NotificationTimeoutSeconds=180, PS ';', 0 git commit/push/tag."
+)
+_MIN_HYGIENE = (
+    "0 Spec/racine; fenêtré StartLine/EndLine (CHANGELOG L1..40); "
+    "batch read->edit->vérif; 0 git commit/push/tag."
 )
 
 
@@ -36,6 +42,7 @@ for _sub in (PLUGIN_ROOT, PLUGIN_ROOT / "observability", PLUGIN_ROOT / "workflow
         sys.path.insert(0, str(_sub_dir))
 
 from _shared.atomic_io import write_json_atomic, write_text_atomic  # type: ignore[import-not-found]  # noqa: E402
+from context_pack import build_context_pack  # type: ignore[import-not-found]  # noqa: E402
 from patch_apply import (  # type: ignore[import-not-found]  # noqa: E402
     BUILDER_HYGIENE_DIRECTIVE, MAX_TREE_FILES, _read_worktree_patch,
     _safe_save_verified_patch, apply_verified_patch, caveman_directive,
@@ -142,22 +149,55 @@ def _validate_task(raw: Any, idx: int, ws_root: Path, default_level: Any) -> Dic
 
 def _build_builder_brief(task: Dict[str, Any], wt_path: Path, caveman_level: str) -> str:
     caveman_line = " ".join(caveman_directive("builder", caveman_level).splitlines()).strip()
-    plan_ref = task["plan_file"] or f"task:{task['id']}"
-    header = (
+    plan_ref = task.get("plan_file") or f"task:{task['id']}"
+    ctx_part = f" Ctx: `{task['context_pack_path']}`." if task.get("context_pack_path") else ""
+
+    # Tier 1 : chemins complets avec préfixe tâche
+    t1 = (
         f"Tâche `{task['id']}` ({task['repo_name']}). "
-        f"Édite UNIQUEMENT `{wt_path}` (jamais `{task['repo_root']}`). Plan: `{plan_ref}`. "
-    )
-    full = f"{header}{caveman_line} {BUILDER_HYGIENE_DIRECTIVE} Zéro git commit/push/tag.".strip()
-    if len(full) <= MAX_BUILDER_BRIEF_CHARS:
-        return full
-    compact = f"{header}{caveman_line} {_COMPACT_HYGIENE}".strip()
-    if len(compact) <= MAX_BUILDER_BRIEF_CHARS:
-        return compact
-    if caveman_line:
-        budget = MAX_BUILDER_BRIEF_CHARS - len(caveman_line) - len(_COMPACT_HYGIENE) - 2
-        if budget > 20:
-            return f"{header[:budget].rstrip()} {caveman_line} {_COMPACT_HYGIENE}".strip()
-    return f"{header}{_COMPACT_HYGIENE}"[:MAX_BUILDER_BRIEF_CHARS]
+        f"Édite UNIQUEMENT `{wt_path}` (jamais `{task['repo_root']}`). Plan: `{plan_ref}`.{ctx_part} "
+        f"{caveman_line} {_COMPACT_HYGIENE}"
+    ).strip()
+    if len(t1) <= MAX_BUILDER_BRIEF_CHARS:
+        return t1
+
+    # Tier 2 : supprime le préfixe redondant Tâche ..., garde tous les chemins complets
+    t2 = (
+        f"Édite `{wt_path}` (jamais `{task['repo_root']}`). Plan: `{plan_ref}`.{ctx_part} "
+        f"{caveman_line} {_COMPACT_HYGIENE}"
+    ).strip()
+    if len(t2) <= MAX_BUILDER_BRIEF_CHARS:
+        return t2
+
+    # Tier 3 : même chose avec _MIN_HYGIENE
+    t3 = (
+        f"Édite `{wt_path}` (jamais `{task['repo_root']}`). Plan: `{plan_ref}`.{ctx_part} "
+        f"{caveman_line} {_MIN_HYGIENE}"
+    ).strip()
+    if len(t3) <= MAX_BUILDER_BRIEF_CHARS:
+        return t3
+
+    # Tier 4 : repli ultime sans couper un chemin ni un backtick
+    t4 = (
+        f"Édite `{wt_path}` (jamais `{task['repo_name']}`). Plan: `{plan_ref}`.{ctx_part} "
+        f"{caveman_line} {_MIN_HYGIENE}"
+    ).strip()
+    if len(t4) <= MAX_BUILDER_BRIEF_CHARS:
+        return t4
+
+    t4_caveman = (
+        f"Édite `{wt_path}` (jamais `{task['repo_name']}`). Plan: `{plan_ref}`.{ctx_part} "
+        f"[Caveman:{caveman_level}] {_MIN_HYGIENE}"
+    ).strip()
+    if len(t4_caveman) <= MAX_BUILDER_BRIEF_CHARS:
+        return t4_caveman
+
+    cand = t4_caveman[:MAX_BUILDER_BRIEF_CHARS]
+    if cand.count("`") % 2 != 0:
+        last_bt = cand.rfind("`")
+        if last_bt > 0:
+            cand = cand[:last_bt].rstrip()
+    return cand
 
 
 def _compute_reviewer_topology(level: str, task_count: int, allow_pro: bool) -> Dict[str, Any]:
@@ -192,6 +232,7 @@ def prepare_wave(
     workspace_root: Optional[Path] = None,
     worktree_base: Optional[Path] = None,
     level_override: Optional[str] = None,
+    generate_context_pack: bool = True,
 ) -> Dict[str, Any]:
     """Valide fail-closed `wave_plan_v1`, crée les worktrees détachés, briefs et état JSON."""
     ws_base = Path(workspace_root).expanduser().resolve() if workspace_root else Path.cwd().resolve()
@@ -213,12 +254,35 @@ def prepare_wave(
 
     wt_base = resolve_worktree_base(worktree_base)
     created_worktrees: List[Tuple[Path, Path]] = []
+    context_packs: Dict[str, str] = {}
     try:
         for spec in validated_tasks:
             repo_root = Path(spec["repo_root"])
             wt_path = create_repo_worktree(repo_root, wt_base, f"{wave_slug}-{_sanitize_name(spec['id'], 'task')}")
             created_worktrees.append((wt_path, repo_root))
-            spec.update({"worktree_path": str(wt_path), "patch_path": "", "changed_files": [], "applied": False})
+            spec.update({
+                "worktree_path": str(wt_path),
+                "patch_path": "",
+                "changed_files": [],
+                "applied": False,
+                "context_pack_path": "",
+            })
+
+        if generate_context_pack:
+            ctx_dir = wt_base / f"swarm-wave-{wave_slug}-ctx"
+            for spec in validated_tasks:
+                plan_file = spec.get("plan_file")
+                if plan_file and Path(plan_file).is_file():
+                    safe_tid = _sanitize_name(spec["id"], "task")
+                    out_pack = ctx_dir / f"{safe_tid}.md"
+                    pack_res = build_context_pack(
+                        plan_file,
+                        Path(spec["worktree_path"]),
+                        output_path=out_pack,
+                    )
+                    if pack_res is not None:
+                        spec["context_pack_path"] = str(pack_res)
+                        context_packs[spec["id"]] = str(pack_res)
 
         preset = load_level_preset_for_ws(eff_ws, level_override)
         eff_level = str(level_override or preset.get("level") or "standard").strip().lower()
@@ -240,6 +304,16 @@ def prepare_wave(
                 cleanup_worktree_best_effort(wt_path, repo_root)
             except Exception:
                 pass
+        for pack_file in context_packs.values():
+            try:
+                Path(pack_file).unlink(missing_ok=True)
+            except OSError:
+                pass
+        if generate_context_pack:
+            try:
+                (wt_base / f"swarm-wave-{wave_slug}-ctx").rmdir()
+            except OSError:
+                pass
         raise
 
     return {
@@ -247,6 +321,7 @@ def prepare_wave(
         "level": eff_level, "execution_engine": execution_engine, "reviewer_topology": reviewer_topology,
         "worktrees": {s["id"]: s["worktree_path"] for s in validated_tasks},
         "builder_briefs": builder_briefs, "tasks": validated_tasks,
+        "context_packs": context_packs,
     }
 
 
@@ -267,8 +342,14 @@ def _select_tasks(all_tasks: List[Dict[str, Any]], task_ids: Optional[Sequence[s
     return selected
 
 
-def extract_wave_diffs(state_file: Any, *, task_ids: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-    """Exécute `git add -N` sur les untracked, extrait les patches et génère les `reviewer_briefs` à froid."""
+def extract_wave_diffs(
+    state_file: Any,
+    *,
+    task_ids: Optional[Sequence[str]] = None,
+    context_lines: int = DEFAULT_DIFF_CONTEXT_LINES,
+    verify_summaries: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Exécute `git add -N` sur les untracked, extrait les patches (-U6) et génère les `reviewer_briefs` à froid."""
     state_path, state = _load_state(state_file)
     selected = _select_tasks(state["tasks"], task_ids)
     wave_slug = _sanitize_name(str(state.get("wave_id") or "wave"), "wave")
@@ -284,7 +365,7 @@ def extract_wave_diffs(state_file: Any, *, task_ids: Optional[Sequence[str]] = N
         if not wt_path.is_dir():
             raise FileNotFoundError(f"Worktree introuvable pour '{tid}' : {wt_path}")
         diff_text = _read_worktree_patch(
-            str(wt_path), "", task.get("target_files"), stage_untracked=True
+            str(wt_path), "", task.get("target_files"), context_lines=context_lines, stage_untracked=True
         )
         dirty_files = _list_worktree_dirty_files(wt_path)
         extracted_files = extract_changed_files_from_diff(diff_text, max_items=MAX_TREE_FILES * 10)
@@ -306,10 +387,23 @@ def extract_wave_diffs(state_file: Any, *, task_ids: Optional[Sequence[str]] = N
         task["patch_path"] = str(patch_file)
         task["changed_files"] = changed_files
         plan_ref = task.get("plan_file") or f"task:{tid}"
+
+        summary_raw = (verify_summaries or {}).get(tid)
+        if summary_raw is None and len(selected) == 1:
+            summary_raw = (verify_summaries or {}).get("") or (verify_summaries or {}).get("_default")
+        clean_summary = " ".join(str(summary_raw or "").split()).strip()[:240]
+        summary_part = (
+            f" Résumé vérification: {clean_summary} (non vérifié à froid, ne dispense pas de l'audit du patch)."
+            if clean_summary
+            else ""
+        )
+
         reviewer_briefs[tid] = (
             f"Revue à froid (0 fork) tâche `{tid}` ({task['repo_name']}). "
-            f"Audite explicitement le fichier `.patch` extrait (`{patch_file}`), pas seulement l'arbre du worktree. "
-            f"Plan: `{plan_ref}`. Verdict PASS/FAIL + BLOCKER/MAJOR/NIT. {caveman_rev}"
+            f"Audite explicitement le fichier `.patch` extrait (`{patch_file}`), pas seulement l'arbre du worktree "
+            f"(lecture worktree fenêtrée réservée aux hunks ambigus, zéro lecture Spec source). "
+            f"Plan: `{plan_ref}`.{summary_part} "
+            f"Verdict PASS/FAIL + BLOCKER/MAJOR/NIT. {caveman_rev}"
         ).strip()
         diffs_out.append({
             "id": tid, "repo_name": task["repo_name"], "patch_path": str(patch_file),
@@ -363,7 +457,7 @@ def apply_wave(state_file: Any, pass_ids: Sequence[str], *, cleanup_worktree: bo
 
 
 def cleanup_wave(state_file: Any, *, remove_state: bool = False) -> Dict[str, Any]:
-    """Nettoie de façon idempotente tous les worktrees de la vague."""
+    """Nettoie de façon idempotente tous les worktrees et context packs de la vague."""
     raw = str(state_file or "").strip()
     if not raw:
         raise ValueError("Chemin state JSON vide.")
@@ -373,6 +467,7 @@ def cleanup_wave(state_file: Any, *, remove_state: bool = False) -> Dict[str, An
 
     _, state = _load_state(state_path)
     cleaned: List[Dict[str, Any]] = []
+    ctx_dirs_to_clean: set[Path] = set()
     for task in state.get("tasks", []):
         wt_raw, repo_raw = str(task.get("worktree_path") or "").strip(), str(task.get("repo_root") or "").strip()
         ok = False
@@ -382,6 +477,23 @@ def cleanup_wave(state_file: Any, *, remove_state: bool = False) -> Dict[str, An
             except Exception:
                 ok = False
         cleaned.append({"id": str(task.get("id") or ""), "cleaned": ok})
+
+        ctx_raw = str(task.get("context_pack_path") or "").strip()
+        if ctx_raw:
+            ctx_p = Path(ctx_raw)
+            if not ctx_p.is_symlink() and ctx_p.is_file():
+                try:
+                    ctx_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            ctx_dirs_to_clean.add(ctx_p.parent)
+
+    for cdir in ctx_dirs_to_clean:
+        if cdir.is_dir() and cdir.name.endswith("-ctx"):
+            try:
+                cdir.rmdir()
+            except OSError:
+                pass
 
     if remove_state:
         try:
@@ -404,11 +516,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_prep.add_argument("--workspace", default=None)
     p_prep.add_argument("--worktree-base", default=None)
     p_prep.add_argument("--level", default=None, choices=["quick", "standard", "deep"])
+    p_prep.add_argument("--no-context-pack", action="store_true", help="Désactive la génération de Context Pack AST.")
     p_prep.add_argument("--json", action="store_true")
 
     p_diff = sub.add_parser("diff", help="Extrait les patches unifiés et briefs reviewer.")
     p_diff.add_argument("--state", required=True)
     p_diff.add_argument("--tasks", nargs="*", default=None)
+    p_diff.add_argument("--context-lines", type=int, default=DEFAULT_DIFF_CONTEXT_LINES, help="Lignes de contexte diff.")
+    p_diff.add_argument("--verify-summary", action="append", default=[], help="Résumé vérification non-bloquant.")
     p_diff.add_argument("--json", action="store_true")
 
     p_apply = sub.add_parser("apply", help="Applique sélectivement les patches PASS sur la branche cible.")
@@ -430,9 +545,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 workspace_root=Path(args.workspace) if args.workspace else None,
                 worktree_base=Path(args.worktree_base) if args.worktree_base else None,
                 level_override=args.level,
+                generate_context_pack=not args.no_context_pack,
             )
         elif args.command == "diff":
-            res = extract_wave_diffs(args.state, task_ids=_parse_id_list(args.tasks) or None)
+            _, state_data = _load_state(args.state)
+            known_ids = {str(t["id"]) for t in state_data.get("tasks", [])}
+            v_summaries: Dict[str, str] = {}
+            for raw_v in (args.verify_summary or []):
+                item_s = str(raw_v).strip()
+                if not item_s:
+                    continue
+                if "=" in item_s:
+                    k, v = item_s.split("=", 1)
+                    k_clean = k.strip()
+                    if k_clean in known_ids:
+                        v_summaries[k_clean] = v.strip()
+                    else:
+                        v_summaries[""] = item_s
+                else:
+                    v_summaries[""] = item_s
+            res = extract_wave_diffs(
+                args.state,
+                task_ids=_parse_id_list(args.tasks) or None,
+                context_lines=args.context_lines,
+                verify_summaries=v_summaries or None,
+            )
         elif args.command == "apply":
             res = apply_wave(args.state, _parse_id_list(args.tasks), cleanup_worktree=not args.no_cleanup)
         else:

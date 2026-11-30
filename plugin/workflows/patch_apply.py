@@ -183,6 +183,7 @@ def _read_worktree_patch(
     fallback_diff: str,
     modified_files: Any = None,
     *,
+    context_lines: int = 3,
     max_prompt_diff_chars: int = MAX_PROMPT_DIFF_CHARS,
     stage_untracked: Optional[bool] = None,
     log_fn: Optional[Callable[[str], None]] = None,
@@ -211,7 +212,8 @@ def _read_worktree_patch(
         if should_stage:
             _stage_untracked_intent(raw_ws, log_fn=warn)
         try:
-            diff_proc = _run_git(raw_ws, ("diff",), timeout=15)
+            diff_args = ("diff",) if int(context_lines) == 3 else ("diff", f"-U{max(0, int(context_lines))}")
+            diff_proc = _run_git(raw_ws, diff_args, timeout=15)
             if diff_proc.returncode == 0 and diff_proc.stdout.strip():
                 return diff_proc.stdout
         except (OSError, subprocess.SubprocessError) as exc:

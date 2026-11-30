@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Tests unitaires pour `plugin/workflows/swarm_wave.py` (100 % stdlib)."""
 
+import io
 import json
 import os
 import subprocess
@@ -310,6 +311,142 @@ class TestSwarmWave(WorkflowEnvTestCase):
                 self.assertEqual(target.read_text(encoding="utf-8"), "UNTOUCHED")
             finally:
                 swarm_wave.cleanup_wave(prep["state_file"], remove_state=True)
+
+    def test_context_pack_generation_brief_and_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws, wt_base, _, _, plan_json, plan_a, _ = self._make_wave_fixture(base)
+            plan_a.write_text(
+                "# Task Alpha\n## Ancres exactes\n- `app.py (~L1-L2)`\n",
+                encoding="utf-8",
+            )
+            # Default: generate_context_pack=True
+            prep = swarm_wave.prepare_wave(plan_json, workspace_root=ws, worktree_base=wt_base)
+            self.assertIn("task-alpha", prep.get("context_packs", {}))
+            pack_path = Path(prep["context_packs"]["task-alpha"])
+            self.assertTrue(pack_path.is_file())
+            brief = prep["builder_briefs"]["task-alpha"]
+            self.assertLessEqual(len(brief), 700)
+            self.assertIn("Ctx:", brief)
+            self.assertIn("git commit/push/tag", brief)
+
+            # Cleanup removes context pack
+            swarm_wave.cleanup_wave(prep["state_file"], remove_state=True)
+            self.assertFalse(pack_path.exists())
+
+            # With generate_context_pack=False (--no-context-pack)
+            prep_no = swarm_wave.prepare_wave(
+                plan_json, workspace_root=ws, worktree_base=wt_base, generate_context_pack=False
+            )
+            self.assertEqual(prep_no.get("context_packs"), {})
+            self.assertNotIn("Ctx:", prep_no["builder_briefs"]["task-alpha"])
+            swarm_wave.cleanup_wave(prep_no["state_file"], remove_state=True)
+
+    def test_builder_brief_with_long_paths_preserves_context_pack_and_budget(self) -> None:
+        long_wt = Path("/home/user/gravity-worktrees/gravity-workflow-1-2026-11-30-w1-workflow-swarm-read-optimization")
+        long_plan = "/home/user/Documents/Github/gravity-workshop/tasks/2026-11-30-w1-workflow-swarm-read-optimization.md"
+        long_ctx = "/home/user/gravity-worktrees/swarm-wave-1-ctx/2026-11-30-w1-workflow-swarm-read-optimization.md"
+        task = {
+            "id": "2026-11-30-w1-workflow-swarm-read-optimization",
+            "repo_name": "gravity-workflow",
+            "repo_root": "/home/user/Documents/Github/gravity-workflow",
+            "plan_file": long_plan,
+            "context_pack_path": long_ctx,
+        }
+        for level in ("lite", "full", "ultra"):
+            brief = swarm_wave._build_builder_brief(task, long_wt, level)
+            self.assertLessEqual(len(brief), 700, f"Brief trop long ({len(brief)}) pour {level}")
+            self.assertIn(str(long_wt), brief)
+            self.assertIn(task["repo_root"], brief)
+            self.assertIn(long_plan, brief)
+            self.assertIn("Ctx:", brief)
+            self.assertIn(long_ctx, brief)
+            self.assertIn("[Caveman:", brief)
+            self.assertIn("git commit/push/tag", brief)
+            self.assertEqual(brief.count("`") % 2, 0, f"Nombre impair de backticks dans le brief: {brief}")
+
+    def test_diff_context_lines_default_u6_and_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = make_gravity_workspace(base, "ws")
+            wt_base = base / "worktrees"
+            repo = base / "repo"
+            # 30 lines with middle edit
+            file_lines = [f"line_{i}" for i in range(1, 31)]
+            _init_git_repo(repo, {"big.txt": "\n".join(file_lines) + "\n"}, branch="dev")
+            plan = ws / "task.md"
+            plan.write_text("# Plan\n", encoding="utf-8")
+            wave_plan = {
+                "schema_version": "wave_plan_v1",
+                "wave": "w-diff-ctx",
+                "workspace": str(ws),
+                "tasks": [{"id": "t1", "repo_root": str(repo), "expected_branch": "dev", "plan_file": str(plan), "status": "ready"}],
+            }
+            plan_json = ws / "wave_plan.json"
+            plan_json.write_text(json.dumps(wave_plan), encoding="utf-8")
+            prep = swarm_wave.prepare_wave(plan_json, workspace_root=ws, worktree_base=wt_base)
+            try:
+                wt_t1 = Path(prep["worktrees"]["t1"])
+                # Modify middle line (line 15)
+                file_lines[14] = "line_15_modified"
+                (wt_t1 / "big.txt").write_text("\n".join(file_lines) + "\n", encoding="utf-8")
+
+                # Default diff context lines is 6
+                diff_u6 = swarm_wave.extract_wave_diffs(prep["state_file"])
+                patch_file = Path(diff_u6["diffs"][0]["patch_path"])
+                patch_text = patch_file.read_text(encoding="utf-8")
+                self.assertIn("line_9", patch_text)
+                self.assertNotIn("line_7", patch_text)
+
+                # Explicit -U3 override
+                diff_u3 = swarm_wave.extract_wave_diffs(prep["state_file"], context_lines=3)
+                patch_u3_text = Path(diff_u3["diffs"][0]["patch_path"]).read_text(encoding="utf-8")
+                self.assertIn("line_12", patch_u3_text)
+                self.assertNotIn("line_9", patch_u3_text)
+            finally:
+                swarm_wave.cleanup_wave(prep["state_file"], remove_state=True)
+
+    def test_reviewer_brief_patch_first_and_verify_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws, wt_base, repo_a, _, plan_json, _, _ = self._make_wave_fixture(base)
+            prep = swarm_wave.prepare_wave(plan_json, workspace_root=ws, worktree_base=wt_base)
+            try:
+                wt_a = Path(prep["worktrees"]["task-alpha"])
+                (wt_a / "app.py").write_text("print('updated_alpha')\n", encoding="utf-8")
+
+                raw_summary = "All 12 unit tests passed.\nLint clean.\nCoverage 100%."
+                diff_res = swarm_wave.extract_wave_diffs(
+                    prep["state_file"],
+                    task_ids=["task-alpha"],
+                    verify_summaries={"task-alpha": raw_summary},
+                )
+                brief = diff_res["reviewer_briefs"]["task-alpha"]
+                self.assertIn("Audite explicitement le fichier `.patch` extrait", brief)
+                self.assertIn("zéro lecture Spec source", brief)
+                self.assertIn("Résumé vérification: All 12 unit tests passed. Lint clean. Coverage 100%.", brief)
+                self.assertIn("non vérifié à froid, ne dispense pas de l'audit du patch", brief)
+
+                # CLI verify-summary with tests=OK (tests is not a task ID -> used as whole summary)
+                out_io = io.StringIO()
+                with mock.patch("sys.stdout", out_io):
+                    ret = swarm_wave.main(["diff", "--state", str(prep["state_file"]), "--verify-summary", "tests=OK", "--tasks", "task-alpha"])
+                self.assertEqual(ret, 0)
+                parsed = json.loads(out_io.getvalue())
+                self.assertIn("Résumé vérification: tests=OK", parsed["reviewer_briefs"]["task-alpha"])
+            finally:
+                swarm_wave.cleanup_wave(prep["state_file"], remove_state=True)
+
+    def test_prepare_wave_rollback_cleans_ctx_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws, wt_base, _, _, plan_json, plan_a, _ = self._make_wave_fixture(base)
+            plan_a.write_text("# Task Alpha\n## Ancres exactes\n- `app.py (~L1-L2)`\n", encoding="utf-8")
+            with mock.patch.object(swarm_wave, "load_level_preset_for_ws", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    swarm_wave.prepare_wave(plan_json, workspace_root=ws, worktree_base=wt_base)
+            remaining_ctx = [p for p in wt_base.iterdir() if p.name.endswith("-ctx")] if wt_base.exists() else []
+            self.assertEqual(remaining_ctx, [], f"Dossier -ctx non nettoyé après rollback: {remaining_ctx}")
 
 
 if __name__ == "__main__":

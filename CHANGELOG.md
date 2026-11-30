@@ -8,8 +8,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`TASK-WF-05` — Optimisation lectures workers Swarm (Context Pack AST, diff -U6, --verify-summary) (`plugin/workflows/context_pack.py`, `tests/test_context_pack.py`):**
+  - Ajout du module déterministe `plugin/workflows/context_pack.py` (0 token LLM, stdlib AST pure domain / I/O adapter, anti-symlink/anti-traversal, borné à 24 ko) pour la génération de packs contextuels dans `swarm_wave.py prepare` (`--no-context-pack`).
+  - Ajout de l'option `--verify-summary` sur `swarm_wave.py diff` avec sanitisation 1 ligne (<= 240 car.) et mention obligatoire `non vérifié à froid, ne dispense pas de l'audit du patch` pour préserver la Porte 5.
 - **`TASK-UX-02` — Declare `SPI-2` `capture_policy` in `plugin/config/module.json` (`plugin/config/module.json`, `tests/test_module_contract.py`):**
   - Added `capture_policy` (`commands: ["/gravity-workflow"]`, `exclude_subcommands: ["status", "evals", "init", "help"]`, `consultative_bypass: true`, `label_prefix: "workflow"`) while keeping all existing `module.json` v1 fields intact, with unit contract coverage in `tests/test_module_contract.py`.
+
+### Changed
+- **`TASK-WF-05` — Resserrage des briefs builder/reviewer et diff -U6 par défaut (`plugin/workflows/swarm_wave.py`, `plugin/workflows/patch_apply.py`, `plugin/scripts/validators/plugin_validator.py`, `tests/test_swarm_wave.py`):**
+  - Resserrage de `_build_builder_brief` (<= 700 car.) interdisant la relecture Spec source/racine, imposant lectures fenêtrées et batching parallèle, avec support `Ctx:`.
+  - Resserrage du brief reviewer patch-first orienté audit du fichier `.patch` et plan.
+  - Contexte diff configurable dans `_read_worktree_patch(context_lines=3)` avec défaut `DEFAULT_DIFF_CONTEXT_LINES = 6` dans `swarm_wave.py diff` (`--context-lines`).
+  - Déclaration de `"context_pack"` dans `WORKFLOW_LOCAL_MODULES` (`plugin_validator.py`).
 
 ## [0.5.0] - 2026-11-27
 

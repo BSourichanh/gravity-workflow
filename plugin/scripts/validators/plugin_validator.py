@@ -60,6 +60,7 @@ WORKFLOW_LOCAL_MODULES: frozenset[str] = validator_core.ALLOWED_LOCAL_MODULES | 
     "state_writer", "profile_engine", "evo_engine", "metrics_signals", "caveman_protocol",
     "eval_checks", "init_workspace", "validators", "base", "plugin_validator", "workspace_validator",
     "worktree_ops", "patch_apply", "swarm_wave", "wave_runner", "review_pipeline",
+    "context_pack",
 })
 _NOT_CONTAINS_SECRET_RE = re.compile(r"not_contains\([^)]*sk-" + r"live-[^)]*\)")
 
