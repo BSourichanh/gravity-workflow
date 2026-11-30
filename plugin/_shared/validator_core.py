@@ -34,6 +34,7 @@ MD_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
 INLINE_CODE_RE = re.compile(r"(`+)([^`\n]*?)\1")
 IGNORED_LINK_PREFIXES = ("#", "http://", "https://", "mailto:", "customization://")
 COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
+SKIP_DIRS = frozenset({".git", "__pycache__", "node_modules", ".venv", "venv"})
 
 
 class Report:
@@ -114,27 +115,35 @@ def check_utf8_no_bom_lf(
     path: Union[str, Path], label: str, report: Report, *, max_bytes: Optional[int] = None, warn_bytes: Optional[int] = None,
 ) -> Optional[bytes]:
     """Validate UTF-8 without BOM, LF line endings, and optional byte budgets."""
-    if is_symlink_or_junction(p := Path(path)):
-        report.error(f"{label} ne doit pas être un lien symbolique ou une jonction.")
-        return None
-    try:
-        raw = p.read_bytes()
-    except OSError as exc:
-        report.error(f"{label} illisible : {exc}")
-        return None
-    payload = raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw
-    if raw.startswith(UTF8_BOM):
-        report.error(f"{label} : BOM UTF-8 interdit (encoder en UTF-8 sans BOM).")
-    if b"\r\n" in raw or b"\r" in raw:
-        report.error(f"{label} : fins de ligne LF requises (CRLF/CR détecté).")
-    try:
-        payload.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        report.error(f"{label} : encodage UTF-8 invalide ({exc}).")
-    if max_bytes is not None and len(raw) > max_bytes:
-        report.error(f"{label} dépasse {max_bytes} octets ({len(raw)} octets).")
-    elif warn_bytes is not None and len(raw) > warn_bytes:
-        report.warn(f"{label} dépasse la cible éditoriale de {warn_bytes} octets ({len(raw)} octets).")
+    cache, budget = getattr(report, "_utf8_cache", None), (max_bytes, warn_bytes)
+    key = os.path.abspath(os.fspath(path)) if cache is not None else ""
+    if cache is not None and key in cache:
+        entry = cache[key]
+        if not (isinstance(entry, tuple) and len(entry) == 3): return entry
+        payload, raw_len, seen_budgets = entry
+        if raw_len is None or budget in seen_budgets: return payload
+        seen_budgets.add(budget)
+    else:
+        payload, raw_len, seen_budgets = None, None, {budget}
+        if is_symlink_or_junction(p := Path(path)):
+            report.error(f"{label} ne doit pas être un lien symbolique ou une jonction.")
+        else:
+            try:
+                raw = p.read_bytes()
+            except OSError as exc:
+                report.error(f"{label} illisible : {exc}")
+            else:
+                raw_len, payload = len(raw), (raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw)
+                if raw.startswith(UTF8_BOM): report.error(f"{label} : BOM UTF-8 interdit (encoder en UTF-8 sans BOM).")
+                if b"\r\n" in raw or b"\r" in raw: report.error(f"{label} : fins de ligne LF requises (CRLF/CR détecté).")
+                try:
+                    payload.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    report.error(f"{label} : encodage UTF-8 invalide ({exc}).")
+        if cache is not None: cache[key] = (payload, raw_len, seen_budgets)
+        if raw_len is None: return payload
+    if max_bytes is not None and raw_len > max_bytes: report.error(f"{label} dépasse {max_bytes} octets ({raw_len} octets).")
+    elif warn_bytes is not None and raw_len > warn_bytes: report.warn(f"{label} dépasse la cible éditoriale de {warn_bytes} octets ({raw_len} octets).")
     return payload
 
 def _read_json_checked(path: Path, label: str, report: Report) -> Optional[dict[str, Any]]:
@@ -150,18 +159,22 @@ def _read_json_checked(path: Path, label: str, report: Report) -> Optional[dict[
         return None
     return data
 
-def check_stdlib_only(py_file: Union[str, Path], report: Report, *, allowed_local_modules: Optional[Iterable[str]] = None) -> None:
+def check_stdlib_only(
+    py_file: Union[str, Path], report: Report, *, allowed_local_modules: Optional[Iterable[str]] = None, source: Optional[str] = None,
+) -> None:
     """Fail-closed AST check enforcing 100% Python 3.10+ stdlib + allowed local modules."""
     if not (stdlib_raw := getattr(sys, "stdlib_module_names", None)):
         report.error("Python 3.10+ requis pour la validation stdlib (sys.stdlib_module_names indisponible).")
         return
-    if is_symlink_or_junction(p := Path(py_file)):
+    p = Path(py_file)
+    if source is None and is_symlink_or_junction(p):
         report.error(f"Lien symbolique ou jonction interdit : {p}")
         return
     allowed = set(stdlib_raw) | (set(ALLOWED_LOCAL_MODULES) if allowed_local_modules is None else set(allowed_local_modules))
     try:
-        tree = compile(p.read_text(encoding="utf-8"), str(p), "exec", flags=ast.PyCF_ONLY_AST | getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0))
-    except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+        src_text = p.read_text(encoding="utf-8") if source is None else source
+        tree = compile(src_text, str(p), "exec", flags=ast.PyCF_ONLY_AST | getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError) as exc:
         report.error(f"Analyse Python impossible pour {p} : {exc}")
         return
     for node in ast.walk(tree):
@@ -173,39 +186,49 @@ def check_stdlib_only(py_file: Union[str, Path], report: Report, *, allowed_loca
 def fix_python_cmd(plugin_root: Union[str, Path]) -> dict[str, Any]:
     """Atomically adapt 'python3' to 'python' or 'py -3' in hooks.json and mcp_config.json."""
     root = Path(plugin_root)
+    if is_symlink_or_junction(root):
+        return {"ok": False, "python_cmd": "python3", "changed": False, "fixed_files": [], "skipped_real_python3": False, "error": f"Lien symbolique ou jonction interdit : {root}"}
     if has_real_python3():
         return {"ok": True, "python_cmd": "python3", "changed": False, "fixed_files": [], "skipped_real_python3": True}
     py_cmd, fixed_files = _detect_portable_python_cmd(), []
-    def _read_s(path: Path) -> Any:
-        raw = path.read_bytes()
-        return json.loads((raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw).decode("utf-8"))
+    def _load(p: Path) -> tuple[Any, Optional[str]]:
+        if is_symlink_or_junction(p):
+            return None, f"Lien symbolique ou jonction interdit : {p}"
+        try:
+            raw = p.read_bytes()
+            return json.loads((raw[len(UTF8_BOM) :] if raw.startswith(UTF8_BOM) else raw).decode("utf-8")), None
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            return None, f"{p.name} invalide : {exc}"
     def _rewrite_h(h: Any) -> bool:
         if isinstance(h, dict) and isinstance(h.get("command"), str) and (nc := _rewrite_python3_cmd(h["command"], py_cmd)) != h["command"]:
             h["command"] = nc
             return True
         return False
-    if (hooks_json := root / "hooks.json").is_file():
-        data, changed = _read_s(hooks_json), False
-        for gcfg in data.values() if isinstance(data, dict) else ():
-            for ev, val in gcfg.items() if isinstance(gcfg, dict) else ():
-                if isinstance(val, list) and (ev in GROUPED_HOOK_EVENTS or ev in FLAT_HOOK_EVENTS):
-                    for h in ([x for e in val if isinstance(e, dict) for x in (e.get("hooks") or ())] if ev in GROUPED_HOOK_EVENTS else val):
-                        changed = _rewrite_h(h) or changed
+    for fname, is_hooks in (("hooks.json", True), ("mcp_config.json", False)):
+        fpath = root / fname
+        if not (fpath.is_file() or is_symlink_or_junction(fpath)):
+            continue
+        data, err = _load(fpath)
+        if err is not None:
+            return {"ok": False, "python_cmd": py_cmd, "changed": bool(fixed_files), "fixed_files": fixed_files, "skipped_real_python3": False, "error": err}
+        changed = False
+        if is_hooks:
+            for gcfg in data.values() if isinstance(data, dict) else ():
+                for ev, val in gcfg.items() if isinstance(gcfg, dict) else ():
+                    if isinstance(val, list) and (ev in GROUPED_HOOK_EVENTS or ev in FLAT_HOOK_EVENTS):
+                        for h in ([x for e in val if isinstance(e, dict) for x in (e.get("hooks") or ())] if ev in GROUPED_HOOK_EVENTS else val):
+                            changed = _rewrite_h(h) or changed
+        else:
+            for scfg in (data.get("mcpServers") or {}).values() if isinstance(data, dict) and isinstance(data.get("mcpServers"), dict) else ():
+                if isinstance(scfg, dict) and scfg.get("command") == "python3":
+                    args = list(scfg.get("args") or [])
+                    scfg["command"] = "py" if py_cmd == "py -3" else py_cmd
+                    if py_cmd == "py -3" and (not args or args[0] != "-3"):
+                        scfg["args"] = ["-3", *args]
+                    changed = True
         if changed:
-            write_json_atomic(hooks_json, data, indent=2, ensure_ascii=False)
-            fixed_files.append("hooks.json")
-    if (mcp_json := root / "mcp_config.json").is_file():
-        mdata, mchanged = _read_s(mcp_json), False
-        for scfg in (mdata.get("mcpServers") or {}).values() if isinstance(mdata, dict) and isinstance(mdata.get("mcpServers"), dict) else ():
-            if isinstance(scfg, dict) and scfg.get("command") == "python3":
-                args = list(scfg.get("args") or [])
-                scfg["command"] = "py" if py_cmd == "py -3" else py_cmd
-                if py_cmd == "py -3" and (not args or args[0] != "-3"):
-                    scfg["args"] = ["-3", *args]
-                mchanged = True
-        if mchanged:
-            write_json_atomic(mcp_json, mdata, indent=2, ensure_ascii=False)
-            fixed_files.append("mcp_config.json")
+            write_json_atomic(fpath, data, indent=2, ensure_ascii=False)
+            fixed_files.append(fname)
     return {"ok": True, "python_cmd": py_cmd, "changed": bool(fixed_files), "fixed_files": fixed_files, "skipped_real_python3": False}
 
 
@@ -493,21 +516,29 @@ def _check_markdown_links(md_path: Path, label: str, report: Report) -> None:
                     if not (md_path.parent / rel).resolve().exists():
                         report.error(f"Lien Markdown relatif cassé dans {label} : {t!r}")
 
-def _scan_text_hygiene(root: Path, cfg: ValidatorConfig, report: Report) -> None:
+def _scan_text_hygiene(root: Path, cfg: ValidatorConfig, report: Report, *, check_stdlib: bool = False) -> None:
     extra = [(str(it[0]), re.compile(it[1]) if isinstance(it[1], str) else it[1]) if isinstance(it, tuple) and len(it) == 2 else ("motif interdit", re.compile(it) if isinstance(it, str) else it) for it in cfg.extra_forbidden_patterns]
-    for fpath in sorted(root.rglob("*")):
-        if "__pycache__" in fpath.parts or ".git" in fpath.parts:
-            continue
-        if is_symlink_or_junction(fpath):
-            report.error(f"Lien symbolique ou jonction interdit : {fpath}")
-        elif fpath.is_file() and fpath.suffix.lower() in (".py", ".md", ".json", ".svg"):
+    pats = (("Jargon interdit", FORBIDDEN_MOD_RE), ("Chemin personnel", PERSONAL_PATH_RE), ("Secret potentiel", SECRET_LEAK_RE), *extra)
+    for cur_root, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        dirnames[:] = [d for d in sorted(dirnames) if d not in SKIP_DIRS and not (is_symlink_or_junction(dp := cur_path / d) and (report.error(f"Lien symbolique ou jonction interdit : {dp}") or True))]
+        for fname in sorted(filenames):
+            if is_symlink_or_junction(fpath := cur_path / fname):
+                report.error(f"Lien symbolique ou jonction interdit : {fpath}")
+                continue
+            if (sfx := fpath.suffix.lower()) not in (".py", ".md", ".json", ".svg") or not fpath.is_file():
+                continue
             rel = fpath.relative_to(root).as_posix()
-            if (payload := check_utf8_no_bom_lf(fpath, rel, report)) is not None:
-                content = payload.decode("utf-8", errors="replace")
-                for label, pat in (("Jargon interdit", FORBIDDEN_MOD_RE), ("Chemin personnel", PERSONAL_PATH_RE), ("Secret potentiel", SECRET_LEAK_RE), *extra):
-                    if pat.search(content):
-                        report.error(f"{label} détecté dans {rel}")
-
+            if (payload := check_utf8_no_bom_lf(fpath, rel, report)) is None:
+                continue
+            try:
+                content = utf8_src = payload.decode("utf-8")
+            except UnicodeDecodeError:
+                content, utf8_src = payload.decode("utf-8", errors="replace"), None
+            if check_stdlib and sfx == ".py" and utf8_src is not None:
+                check_stdlib_only(fpath, report, allowed_local_modules=cfg.allowed_local_modules, source=utf8_src)
+            for label, pat in pats:
+                if pat.search(content): report.error(f"{label} détecté dans {rel}")
 
 def validate_plugin_tree(cfg_or_root: Union[ValidatorConfig, Path, str], report: Optional[Report] = None) -> Report:
     """Run unified validation across plugin manifest, module contract, skills, rules, hooks, MCP, and stdlib."""
@@ -516,36 +547,34 @@ def validate_plugin_tree(cfg_or_root: Union[ValidatorConfig, Path, str], report:
     if is_symlink_or_junction(root) or not root.is_dir():
         rep.error(f"Racine plugin invalide ou lien symbolique/jonction : {root}")
         return rep
-    for sub in cfg.required_dirs:
-        if not (root / sub).is_dir():
-            rep.error(f"Dossier requis manquant : {sub}/")
-    manifest = validate_plugin_manifest(root, rep, expected_name=cfg.expected_plugin_name)
-    exp_pname = cfg.expected_plugin_name or (manifest.get("name") if isinstance(manifest, dict) else None)
-    if cfg.require_module_contract or (root / "config" / "module.json").is_file():
-        validate_module_contract(root, rep, expected_plugin_name=exp_pname, expected_module_id=cfg.expected_module_id)
-    validate_skills(root, rep, max_bytes=cfg.skill_max_bytes)
-    if rules_file := (root / "rules" / "AGENTS.md"):
+    rep._utf8_cache = {}
+    try:
+        for sub in cfg.required_dirs:
+            if not (root / sub).is_dir(): rep.error(f"Dossier requis manquant : {sub}/")
+        manifest = validate_plugin_manifest(root, rep, expected_name=cfg.expected_plugin_name)
+        exp_pname = cfg.expected_plugin_name or (manifest.get("name") if isinstance(manifest, dict) else None)
+        if cfg.require_module_contract or (root / "config" / "module.json").is_file():
+            validate_module_contract(root, rep, expected_plugin_name=exp_pname, expected_module_id=cfg.expected_module_id)
+        validate_skills(root, rep, max_bytes=cfg.skill_max_bytes)
+        rules_file = root / "rules" / "AGENTS.md"
         if cfg.require_rules_agents and not rules_file.is_file():
             rep.error("rules/AGENTS.md introuvable.")
-        elif rules_file.is_file() and (rb := check_utf8_no_bom_lf(rules_file, "rules/AGENTS.md", rep, max_bytes=cfg.rules_max_bytes, warn_bytes=cfg.rules_warn_bytes)) is not None:
-            if rb.decode("utf-8", errors="replace").lstrip().startswith("---"):
-                rep.error("rules/AGENTS.md ne doit pas contenir de frontmatter YAML.")
-    if root.name == "plugin" and (root.parent / "AGENTS.md").is_file():
-        check_utf8_no_bom_lf(root.parent / "AGENTS.md", "AGENTS.md", rep, max_bytes=cfg.repo_agents_max_bytes)
-    if cfg.require_hooks_config or (root / "hooks.json").is_file():
-        validate_hooks_config(root / "hooks.json", rep, plugin_root=root, is_portable_template=cfg.is_portable_template, required_pretool_matchers=cfg.required_pretool_matchers)
-    if cfg.require_mcp_config or (root / "mcp_config.json").is_file():
-        validate_mcp_config(root, rep)
-    if cfg.check_links:
-        md_items = ([((root / "README.md"), "README.md")] if (root / "README.md").is_file() else []) + [(sk, sk.relative_to(root).as_posix()) for sk in (sorted((root / "skills").glob("*/SKILL.md")) if (root / "skills").is_dir() else ())]
-        for md_p, lbl in md_items:
-            _check_markdown_links(md_p, lbl, rep)
-    for py_file in sorted(root.rglob("*.py")):
-        if "__pycache__" not in py_file.parts:
-            check_stdlib_only(py_file, rep, allowed_local_modules=cfg.allowed_local_modules)
-    _scan_text_hygiene(root, cfg, rep)
-    if cfg.extra_check_fn is not None:
-        cfg.extra_check_fn(root, rep)
+        elif rules_file.is_file() and (rb := check_utf8_no_bom_lf(rules_file, "rules/AGENTS.md", rep, max_bytes=cfg.rules_max_bytes, warn_bytes=cfg.rules_warn_bytes)) is not None and rb.decode("utf-8", errors="replace").lstrip().startswith("---"):
+            rep.error("rules/AGENTS.md ne doit pas contenir de frontmatter YAML.")
+        if root.name == "plugin" and (root.parent / "AGENTS.md").is_file():
+            check_utf8_no_bom_lf(root.parent / "AGENTS.md", "AGENTS.md", rep, max_bytes=cfg.repo_agents_max_bytes)
+        if cfg.require_hooks_config or (root / "hooks.json").is_file():
+            validate_hooks_config(root / "hooks.json", rep, plugin_root=root, is_portable_template=cfg.is_portable_template, required_pretool_matchers=cfg.required_pretool_matchers)
+        if cfg.require_mcp_config or (root / "mcp_config.json").is_file():
+            validate_mcp_config(root, rep)
+        if cfg.check_links:
+            for md_p, lbl in (([((root / "README.md"), "README.md")] if (root / "README.md").is_file() else []) + [(sk, sk.relative_to(root).as_posix()) for sk in (sorted((root / "skills").glob("*/SKILL.md")) if (root / "skills").is_dir() else ())]):
+                _check_markdown_links(md_p, lbl, rep)
+        _scan_text_hygiene(root, cfg, rep, check_stdlib=True)
+        if cfg.extra_check_fn is not None:
+            cfg.extra_check_fn(root, rep)
+    finally:
+        rep._utf8_cache = None
     return rep
 
 def run_agy_plugin_validate(
@@ -561,18 +590,23 @@ def run_agy_plugin_validate(
     is_snap = "/snap/" in resolved_bin or "/snap/" in os.path.realpath(resolved_bin)
     has_hidden = any(part.startswith(".") for part in Path(src_abs).parts if part not in ("/", ""))
     tmp_base = os.path.abspath(tempfile.gettempdir())
-    in_posix_tmp = os.name != "nt" and Path(src_abs).parts[:2] == ("/", "tmp")
-    in_tmp = in_posix_tmp or src_abs == tmp_base or src_abs.startswith(tmp_base.rstrip(os.sep) + os.sep)
+    in_tmp = (os.name != "nt" and Path(src_abs).parts[:2] == ("/", "tmp")) or src_abs == tmp_base or src_abs.startswith(tmp_base.rstrip(os.sep) + os.sep)
     stage_parent, target_dir, staged = None, src_abs, False
+    _dec = lambda v: v.decode("utf-8", errors="replace") if isinstance(v, bytes) else (v or "")
     try:
         if is_snap or has_hidden or in_tmp:
             stage_parent = tempfile.mkdtemp(prefix="gravity-validate-", dir=_safe_home_str())
             target_dir = os.path.join(stage_parent, "plugin")
-            shutil.copytree(src_abs, target_dir, ignore=COPY_IGNORE)
+            shutil.copytree(src_abs, target_dir, symlinks=True, ignore=COPY_IGNORE)
             staged = True
         cmd = [resolved_bin, "plugin", "validate", target_dir] + (["--strict"] if strict else [])
         proc = subprocess.run(cmd, shell=False, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout_s, check=False)
         return {"rc": proc.returncode, "ok": proc.returncode == 0, "stdout": proc.stdout, "stderr": proc.stderr, "staged": staged, "agy_bin": resolved_bin}
+    except subprocess.TimeoutExpired as exc:
+        err, msg = _dec(exc.stderr), f"Timeout 'agy plugin validate' après {timeout_s}s"
+        return {"rc": 124, "ok": False, "stdout": _dec(exc.stdout), "stderr": f"{err}\n{msg}".strip() if err else msg, "staged": staged, "agy_bin": resolved_bin}
+    except OSError as exc:
+        return {"rc": 127, "ok": False, "stdout": "", "stderr": str(exc), "staged": staged, "agy_bin": resolved_bin}
     finally:
         if stage_parent is not None:
             shutil.rmtree(stage_parent, ignore_errors=True)
@@ -604,12 +638,11 @@ def run_cli(base_cfg: Optional[ValidatorConfig] = None, argv: Optional[Sequence[
         cfg = replace(base_cfg, plugin_root=plugin_root, strict=strict, json_output=bool(args.json)) if base_cfg else ValidatorConfig(plugin_root=plugin_root, strict=strict, json_output=bool(args.json))
         validate_plugin_tree(cfg, report)
         mode = "Plugin"
+    ok = report.ok(strict)
     if args.json:
         print(report.to_json(strict))
-        return 0 if report.ok(strict) else 1
-    for tag, items in (("[INFO] ", report.infos), ("[ERROR]", report.errors), ("[WARN] ", report.warnings)):
-        for msg in items:
-            print(f"{tag} {msg}")
-    ok = report.ok(strict)
-    print(f"[PASS] Validation {mode} réussie (0 erreur, {len(report.warnings)} avertissement)." if ok else f"[FAIL] Validation {mode} échouée ({len(report.errors)} erreur(s), {len(report.warnings)} avertissement(s)).")
+    else:
+        for tag, items in (("[INFO] ", report.infos), ("[ERROR]", report.errors), ("[WARN] ", report.warnings)):
+            for msg in items: print(f"{tag} {msg}")
+        print(f"[PASS] Validation {mode} réussie (0 erreur, {len(report.warnings)} avertissement)." if ok else f"[FAIL] Validation {mode} échouée ({len(report.errors)} erreur(s), {len(report.warnings)} avertissement(s)).")
     return 0 if ok else 1

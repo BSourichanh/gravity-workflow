@@ -329,6 +329,25 @@ def check_environment(
     return 0
 
 
+def _find_symlink_or_junction(root_dir: str) -> Optional[str]:
+    if is_symlink_or_junction(root_dir):
+        return root_dir
+    for cur_root, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            if d == "__pycache__":
+                continue
+            dp = os.path.join(cur_root, d)
+            if is_symlink_or_junction(dp):
+                return dp
+            kept.append(d)
+        dirnames[:] = kept
+        for f in sorted(filenames):
+            fp = os.path.join(cur_root, f)
+            if is_symlink_or_junction(fp):
+                return fp
+    return None
+
 def install_copy(
     spec: InstallSpec, target_dir: Union[str, Path], *, force: bool = False,
     no_fix_python: bool = False, skip_validate: bool = False, dry_run: bool = False,
@@ -360,12 +379,14 @@ def install_copy(
             print("[DRY-RUN] Run validate.py --strict on staged copy before committing")
         return 0
 
+    if (bad_src := _find_symlink_or_junction(src_str)):
+        return _err(f"Refusing symlink or junction in plugin source: {bad_src}")
     parent_dir = os.path.dirname(os.path.abspath(t_str))
     ensure_safe_dir(parent_dir)
     stage_parent = tempfile.mkdtemp(prefix=f".{spec.plugin_name}-stage-", dir=parent_dir)
     staged_dir, backup_parent = os.path.join(stage_parent, spec.plugin_name), None
     try:
-        shutil.copytree(src_str, staged_dir, ignore=COPY_IGNORE)
+        shutil.copytree(src_str, staged_dir, symlinks=True, ignore=COPY_IGNORE)
         ensure_posix_exec_bits(staged_dir, spec.exec_scripts)
         if will_fix_py and not _proc_ok(run_fix_python_cmd(staged_dir, spec), "Failed to adapt python3 commands on staged copy."):
             return 1
@@ -436,7 +457,8 @@ def uninstall_plugin(spec: InstallSpec, target_dir: Optional[Union[str, Path]], 
         if not _proc_ok(_run_subprocess([agy_bin, "plugin", "uninstall", spec.plugin_name]), "'agy plugin uninstall' failed."):
             return 1
         return print(f"[OK]    Uninstalled {display} via 'agy plugin uninstall'.") or 0
-    assert target_dir is not None
+    if target_dir is None:
+        return _err("Target directory is required for copy uninstall.")
     t_str = os.fspath(target_dir)
     if (unsafe := _check_target_safety(t_str, spec.plugin_source)):
         return _err(unsafe)
@@ -446,7 +468,8 @@ def uninstall_plugin(spec: InstallSpec, target_dir: Optional[Union[str, Path]], 
         return _err(f"Refusing to remove non-{spec.plugin_name} directory: {t_str}")
     if dry_run:
         return print(f"[DRY-RUN] Remove {display} plugin directory: {t_str}") or 0
-    shutil.rmtree(t_str)
+    if not _best_effort_remove(t_str):
+        return _err(f"Failed to remove {display} plugin directory: {t_str}")
     return print(f"[OK]    Removed {display} plugin from {t_str} ($GRAVITY_HOME data preserved).") or 0
 
 
