@@ -4,11 +4,10 @@
 import argparse
 import json
 import re
-import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 WAVE_PLAN_SCHEMA_VERSION = "wave_plan_v1"
 BLOCKED_TASK_STATUSES = frozenset({"draft", "done", "archived", "cancelled"})
@@ -44,13 +43,13 @@ for _sub in (PLUGIN_ROOT, PLUGIN_ROOT / "observability", PLUGIN_ROOT / "workflow
 from _shared.atomic_io import write_json_atomic, write_text_atomic  # type: ignore[import-not-found]  # noqa: E402
 from context_pack import build_context_pack  # type: ignore[import-not-found]  # noqa: E402
 from patch_apply import (  # type: ignore[import-not-found]  # noqa: E402
-    BUILDER_HYGIENE_DIRECTIVE, MAX_TREE_FILES, _read_worktree_patch,
+    MAX_TREE_FILES, _read_worktree_patch,
     _safe_save_verified_patch, apply_verified_patch, caveman_directive,
     collect_changed_files, extract_changed_files_from_diff,
     load_level_preset_for_ws,
 )
 from worktree_ops import (  # type: ignore[import-not-found]  # noqa: E402
-    _list_worktree_dirty_files, cleanup_worktree_best_effort,
+    _list_worktree_dirty_files, _run_git, cleanup_worktree_best_effort,
     create_repo_worktree, resolve_worktree_base,
 )
 
@@ -58,13 +57,6 @@ from worktree_ops import (  # type: ignore[import-not-found]  # noqa: E402
 def _sanitize_name(raw: str, fallback: str = "item") -> str:
     cleaned = _SAFE_NAME_RE.sub("-", str(raw or "").strip()).strip("-.").replace("..", "-")
     return cleaned or fallback
-
-
-def _run_git(repo_or_wt: Path, args: Sequence[str], timeout: int = 15) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", "-C", str(repo_or_wt), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
-    )
 
 
 def _check_expected_branch(repo_root: Path, expected_branch: str) -> None:
@@ -388,9 +380,11 @@ def extract_wave_diffs(
         task["changed_files"] = changed_files
         plan_ref = task.get("plan_file") or f"task:{tid}"
 
-        summary_raw = (verify_summaries or {}).get(tid)
-        if summary_raw is None and len(selected) == 1:
-            summary_raw = (verify_summaries or {}).get("") or (verify_summaries or {}).get("_default")
+        summaries = verify_summaries or {}
+        fallback_summary = summaries.get("") or summaries.get("_default") or ""
+        summary_raw = summaries.get(tid)
+        if summary_raw is None:
+            summary_raw = fallback_summary
         clean_summary = " ".join(str(summary_raw or "").split()).strip()[:240]
         summary_part = (
             f" Résumé vérification: {clean_summary} (non vérifié à froid, ne dispense pas de l'audit du patch)."
@@ -507,6 +501,28 @@ def _parse_id_list(values: Optional[List[str]]) -> List[str]:
     return [part.strip() for val in (values or []) for part in str(val).split(",") if part.strip()]
 
 
+def _parse_verify_summaries(
+    raw_values: Optional[Sequence[str]],
+    known_ids: Iterable[str],
+) -> Dict[str, str]:
+    """Parse `--verify-summary` (`task_id=summary` ou global) sans écraser les entrées existantes."""
+    known = {str(k) for k in known_ids}
+    buckets: Dict[str, List[str]] = {}
+    for raw_v in raw_values or ():
+        item_s = str(raw_v).strip()
+        if not item_s:
+            continue
+        key, val = "", item_s
+        if "=" in item_s:
+            k, v = item_s.split("=", 1)
+            k_clean = k.strip()
+            if k_clean in known:
+                key, val = k_clean, v.strip()
+        if val:
+            buckets.setdefault(key, []).append(val)
+    return {k: "; ".join(parts) for k, parts in buckets.items() if parts}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Orchestration déterministe de vagues Swarm (wave_plan_v1).")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -550,20 +566,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command == "diff":
             _, state_data = _load_state(args.state)
             known_ids = {str(t["id"]) for t in state_data.get("tasks", [])}
-            v_summaries: Dict[str, str] = {}
-            for raw_v in (args.verify_summary or []):
-                item_s = str(raw_v).strip()
-                if not item_s:
-                    continue
-                if "=" in item_s:
-                    k, v = item_s.split("=", 1)
-                    k_clean = k.strip()
-                    if k_clean in known_ids:
-                        v_summaries[k_clean] = v.strip()
-                    else:
-                        v_summaries[""] = item_s
-                else:
-                    v_summaries[""] = item_s
+            v_summaries = _parse_verify_summaries(args.verify_summary, known_ids)
             res = extract_wave_diffs(
                 args.state,
                 task_ids=_parse_id_list(args.tasks) or None,

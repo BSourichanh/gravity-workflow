@@ -104,6 +104,66 @@ def unused_func():
         empty = context_pack.extract_python_slices(broken_source, symbols=["broken"])
         self.assertEqual(empty, "")
 
+    def test_parse_task_anchors_comma_ranges_secondary_symbols_and_h3(self) -> None:
+        md = """## Ancres exactes
+
+### Backend
+- `plugin/workflows/context_pack.py::parse_task_anchors (~L13-L60)`, `extract_python_slices (~L115-L145, ~L191-L205)` — ignorer `dest.is_symlink()`
+- `plugin/workflows/swarm_wave.py::_run_git (~L45-L68)` & `_parse_verify_summaries (~L390-L396, ~L554-L568)` — nettoyer `BUILDER_HYGIENE_DIRECTIVE`
+
+### Docs
+- `docs/guide.md (~L62-L81, ~L191-L205)` — plages multiples
+
+## Invariants
+- `should_not_be_parsed.py (~L1-L5)`
+"""
+        anchors = context_pack.parse_task_anchors(md)
+        self.assertNotIn("should_not_be_parsed.py", anchors)
+        self.assertNotIn("extract_python_slices", anchors)
+        self.assertNotIn("_parse_verify_summaries", anchors)
+        self.assertNotIn("dest.is_symlink()", anchors)
+        self.assertEqual(
+            anchors["plugin/workflows/context_pack.py"]["symbols"],
+            ["parse_task_anchors", "extract_python_slices"],
+        )
+        self.assertEqual(
+            anchors["plugin/workflows/context_pack.py"]["line_ranges"],
+            [(13, 60), (115, 145), (191, 205)],
+        )
+        self.assertEqual(
+            anchors["plugin/workflows/swarm_wave.py"]["symbols"],
+            ["_run_git", "_parse_verify_summaries"],
+        )
+        self.assertEqual(
+            anchors["plugin/workflows/swarm_wave.py"]["line_ranges"],
+            [(45, 68), (390, 396), (554, 568)],
+        )
+        self.assertEqual(anchors["docs/guide.md"]["line_ranges"], [(62, 81), (191, 205)])
+
+    def test_extract_python_slices_includes_decorators(self) -> None:
+        source = """from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Item:
+    name: str
+
+    @property
+    def label(self) -> str:
+        return self.name
+
+def other():
+    pass
+"""
+        cls_slice = context_pack.extract_python_slices(source, symbols=["Item"])
+        self.assertIn("@dataclass(frozen=True)", cls_slice)
+        self.assertIn("class Item:", cls_slice)
+        self.assertNotIn("def other", cls_slice)
+
+        prop_slice = context_pack.extract_python_slices(source, symbols=["Item.label"])
+        self.assertIn("@property", prop_slice)
+        self.assertIn("def label(self)", prop_slice)
+        self.assertNotIn("@dataclass", prop_slice)
+
 
 class TestContextPackIO(WorkflowEnvTestCase):
     def test_build_context_pack_normal_and_output(self) -> None:
@@ -183,8 +243,30 @@ class TestContextPackIO(WorkflowEnvTestCase):
             self.assertIsNotNone(res)
             raw = out_pack.read_bytes()
             self.assertLessEqual(len(raw), 300)
-            self.assertIn("tronqué", raw.decode("utf-8", errors="replace"))
-            self.assertIn("300 octets", raw.decode("utf-8", errors="replace"))
+            decoded = raw.decode("utf-8", errors="replace")
+            self.assertIn("tronqué", decoded)
+            self.assertIn("300 octets", decoded)
+            self.assertIsNone(context_pack._has_open_fence(decoded))
+            self.assertIn("\n```", decoded)
+
+    def test_build_context_pack_rejects_output_path_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            (wt / "app.py").write_text("X = 1\n", encoding="utf-8")
+            plan = wt / "task.md"
+            plan.write_text("## Ancres exactes\n- `app.py (~L1-L1)`\n", encoding="utf-8")
+
+            victim = Path(tmp) / "victim.txt"
+            victim.write_text("ORIGINAL", encoding="utf-8")
+            out_link = Path(tmp) / "out_link.md"
+            try:
+                os.symlink(victim, out_link)
+            except OSError:
+                return
+            with self.assertRaises(ValueError):
+                context_pack.build_context_pack(plan, wt, output_path=out_link)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
 
 
 if __name__ == "__main__":

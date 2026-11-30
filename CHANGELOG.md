@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `capture_policy` (`commands: ["/gravity-workflow"]`, `exclude_subcommands: ["status", "evals", "init", "help"]`, `consultative_bypass: true`, `label_prefix: "workflow"`) while keeping all existing `module.json` v1 fields intact, with unit contract coverage in `tests/test_module_contract.py`.
 
 ### Changed
+- **`TASK-AUD-04` — Durcissement `context_pack.py` & nettoyage `swarm_wave.py` (`plugin/workflows/context_pack.py`, `plugin/workflows/swarm_wave.py`, `tests/test_context_pack.py`, `tests/test_swarm_wave.py`):**
+  - Support des plages multiples séparées par virgules (`~L62-L81, ~L191-L205`), des symboles secondaires par puce, des sous-titres `###` dans `## Ancres exactes`, des décorateurs AST (`@dataclass`/`@property`) via `_node_start_lineno`, du rejet explicite `is_symlink()` sur `output_path` avant `.resolve()`, et de la fermeture des fences Markdown ouvertes lors de la troncature par octets (`_truncate_markdown_bytes`).
+  - Suppression de l'import mort `BUILDER_HYGIENE_DIRECTIVE` et délégation de `_run_git` à `worktree_ops._run_git` dans `swarm_wave.py`, avec extraction de `_parse_verify_summaries` gérant `--verify-summary` multi-tâches sans écrasement.
 - **`TASK-WF-05` — Resserrage des briefs builder/reviewer et diff -U6 par défaut (`plugin/workflows/swarm_wave.py`, `plugin/workflows/patch_apply.py`, `plugin/scripts/validators/plugin_validator.py`, `tests/test_swarm_wave.py`):**
   - Resserrage de `_build_builder_brief` (<= 700 car.) interdisant la relecture Spec source/racine, imposant lectures fenêtrées et batching parallèle, avec support `Ctx:`.
   - Resserrage du brief reviewer patch-first orienté audit du fichier `.patch` et plan.

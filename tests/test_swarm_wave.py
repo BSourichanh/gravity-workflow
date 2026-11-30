@@ -434,8 +434,31 @@ class TestSwarmWave(WorkflowEnvTestCase):
                 self.assertEqual(ret, 0)
                 parsed = json.loads(out_io.getvalue())
                 self.assertIn("Résumé vérification: tests=OK", parsed["reviewer_briefs"]["task-alpha"])
+
+                # Multi-task & non-overwriting --verify-summary via CLI
+                (Path(prep["worktrees"]["task-beta"]) / "lib.py").write_text("print('updated_beta')\n", encoding="utf-8")
+                out_multi = io.StringIO()
+                with mock.patch("sys.stdout", out_multi):
+                    ret_m = swarm_wave.main([
+                        "diff",
+                        "--state", str(prep["state_file"]),
+                        "--verify-summary", "unit=ok",
+                        "--verify-summary", "lint clean",
+                        "--verify-summary", "task-beta=beta unit ok",
+                        "--verify-summary", "task-beta=beta lint ok",
+                    ])
+                self.assertEqual(ret_m, 0)
+                parsed_m = json.loads(out_multi.getvalue())
+                brief_a = parsed_m["reviewer_briefs"]["task-alpha"]
+                brief_b = parsed_m["reviewer_briefs"]["task-beta"]
+                self.assertIn("Résumé vérification: unit=ok; lint clean", brief_a)
+                self.assertIn("Résumé vérification: beta unit ok; beta lint ok", brief_b)
             finally:
                 swarm_wave.cleanup_wave(prep["state_file"], remove_state=True)
+
+    def test_run_git_delegates_to_worktree_ops_and_dead_import_removed(self) -> None:
+        self.assertIs(swarm_wave._run_git, worktree_ops._run_git)
+        self.assertFalse(hasattr(swarm_wave, "BUILDER_HYGIENE_DIRECTIVE"))
 
     def test_prepare_wave_rollback_cleans_ctx_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
