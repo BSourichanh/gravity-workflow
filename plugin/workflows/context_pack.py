@@ -6,10 +6,17 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 DEFAULT_MAX_PACK_BYTES = 24_000
 CHANGELOG_HEAD_LINES = 40
+CONFIDENCE_EXTRACTED = "EXTRACTED"
+CONFIDENCE_INFERRED = "INFERRED"
+PACK_LEGEND = (
+    "> Légende : [EXTRACTED] = AST statique résolu ; "
+    "[INFERRED] = plage ~L, repli texte ou appel dynamique."
+)
+_DYNAMIC_BUILTIN_CALLS = frozenset({"getattr", "setattr", "delattr", "__import__", "eval", "exec"})
 
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9_./\-]+$")
 _RANGES_GROUP_RE = re.compile(r"\s*(?:~?L?\d+(?:\s*-\s*~?L?\d+)?)(?:\s*,\s*(?:~?L?\d+(?:\s*-\s*~?L?\d+)?))*\s*")
@@ -137,49 +144,170 @@ def _node_start_lineno(node: ast.AST) -> int:
     return min([lineno, *(getattr(d, "lineno", lineno) for d in decs)]) if decs else lineno
 
 
+def _collect_import_aliases(
+    nodes: Iterable[ast.AST],
+) -> Tuple[Set[str], Set[str], Set[str], Set[str]]:
+    """Collecte les alias de modules/fonctions liés aux appels dynamiques."""
+    dynamic_fns: Set[str] = set(_DYNAMIC_BUILTIN_CALLS)
+    importlib_mods: Set[str] = {"importlib"}
+    subprocess_mods: Set[str] = {"subprocess"}
+    builtins_mods: Set[str] = {"builtins"}
+    for root in nodes:
+        for node in ast.walk(root):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    bound = alias.asname or alias.name.split(".", 1)[0]
+                    if alias.name == "importlib":
+                        importlib_mods.add(bound)
+                    elif alias.name == "subprocess":
+                        subprocess_mods.add(bound)
+                    elif alias.name == "builtins":
+                        builtins_mods.add(bound)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "importlib":
+                    for alias in node.names:
+                        if alias.name == "import_module":
+                            dynamic_fns.add(alias.asname or alias.name)
+                elif node.module == "subprocess":
+                    for alias in node.names:
+                        dynamic_fns.add(alias.asname or alias.name)
+                elif node.module == "builtins":
+                    for alias in node.names:
+                        if alias.name in _DYNAMIC_BUILTIN_CALLS:
+                            dynamic_fns.add(alias.asname or alias.name)
+    return dynamic_fns, importlib_mods, subprocess_mods, builtins_mods
+
+
+def _is_dynamic_call(
+    call: ast.Call,
+    dynamic_fns: Set[str],
+    importlib_mods: Set[str],
+    subprocess_mods: Set[str],
+    builtins_mods: Set[str],
+) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name):
+        return func.id in dynamic_fns
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        mod = func.value.id
+        if mod in subprocess_mods:
+            return True
+        if mod in importlib_mods and func.attr == "import_module":
+            return True
+        if mod in builtins_mods and func.attr in _DYNAMIC_BUILTIN_CALLS:
+            return True
+    return False
+
+
+def _nodes_have_dynamic_call(
+    tree: ast.Module,
+    extracted_nodes: Sequence[ast.AST],
+    line_ranges: Sequence[Tuple[int, int]],
+) -> bool:
+    """Détecte les appels dynamiques suspects dans les nœuds extraits ou plages explicites."""
+    dynamic_fns, importlib_mods, subprocess_mods, builtins_mods = _collect_import_aliases(
+        [*tree.body, *extracted_nodes]
+    )
+    for root in extracted_nodes:
+        for node in ast.walk(root):
+            if isinstance(node, ast.Call) and _is_dynamic_call(
+                node, dynamic_fns, importlib_mods, subprocess_mods, builtins_mods
+            ):
+                return True
+    if line_ranges:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                lineno = getattr(node, "lineno", 0)
+                if any(s <= lineno <= e for s, e in line_ranges) and _is_dynamic_call(
+                    node, dynamic_fns, importlib_mods, subprocess_mods, builtins_mods
+                ):
+                    return True
+    return False
+
+
+def extract_python_slices_with_confidence(
+    source: str,
+    symbols: Sequence[str] = (),
+    line_ranges: Sequence[Tuple[int, int]] = (),
+) -> Tuple[str, str]:
+    """Extrait imports et symboles ciblés via AST et qualifie la confiance (EXTRACTED/INFERRED)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        text = extract_text_slices(source, line_ranges) if line_ranges else ""
+        return text, CONFIDENCE_INFERRED
+
+    ranges: List[Tuple[int, int]] = []
+    import_nodes: List[ast.AST] = []
+    extracted_nodes: List[ast.AST] = []
+    sym_set = set(symbols)
+    symbol_resolved = False
+
+    # 1. Imports top-level
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
+            import_nodes.append(node)
+            extracted_nodes.append(node)
+            if sym_set:
+                if isinstance(node, ast.Import) and any(
+                    (a.asname or a.name.split(".", 1)[0]) in sym_set or a.name in sym_set for a in node.names
+                ):
+                    symbol_resolved = True
+                elif isinstance(node, ast.ImportFrom) and any(
+                    (a.asname or a.name) in sym_set for a in node.names
+                ):
+                    symbol_resolved = True
+
+    # 2. Symboles ciblés
+    if sym_set:
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if node.name in sym_set:
+                    ranges.append((_node_start_lineno(node), getattr(node, "end_lineno", node.lineno)))
+                    extracted_nodes.append(node)
+                    symbol_resolved = True
+                if isinstance(node, ast.ClassDef):
+                    for child in node.body:
+                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            if child.name in sym_set or f"{node.name}.{child.name}" in sym_set:
+                                ranges.append((_node_start_lineno(child), getattr(child, "end_lineno", child.lineno)))
+                                extracted_nodes.append(child)
+                                symbol_resolved = True
+            elif isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id in sym_set for t in node.targets):
+                    ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
+                    extracted_nodes.append(node)
+                    symbol_resolved = True
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id in sym_set:
+                    ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
+                    extracted_nodes.append(node)
+                    symbol_resolved = True
+
+    # 3. Plages explicites
+    ranges.extend(line_ranges)
+    merged = _merge_ranges(ranges)
+    if not merged:
+        return "", CONFIDENCE_INFERRED
+    slices = extract_text_slices(source, merged)
+    if not slices:
+        return "", CONFIDENCE_INFERRED
+
+    ast_resolved = symbol_resolved or (not sym_set and not line_ranges and bool(import_nodes))
+    if not ast_resolved or _nodes_have_dynamic_call(tree, extracted_nodes, line_ranges):
+        return slices, CONFIDENCE_INFERRED
+    return slices, CONFIDENCE_EXTRACTED
+
+
 def extract_python_slices(
     source: str,
     symbols: Sequence[str] = (),
     line_ranges: Sequence[Tuple[int, int]] = (),
 ) -> str:
     """Extrait imports et symboles ciblés via AST, avec repli ~L si SyntaxError."""
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return extract_text_slices(source, line_ranges) if line_ranges else ""
-
-    ranges: List[Tuple[int, int]] = []
-    # 1. Imports top-level
-    for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
-
-    # 2. Symboles ciblés
-    sym_set = set(symbols)
-    if sym_set:
-        for node in tree.body:
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                if node.name in sym_set:
-                    ranges.append((_node_start_lineno(node), getattr(node, "end_lineno", node.lineno)))
-                if isinstance(node, ast.ClassDef):
-                    for child in node.body:
-                        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                            if child.name in sym_set or f"{node.name}.{child.name}" in sym_set:
-                                ranges.append((_node_start_lineno(child), getattr(child, "end_lineno", child.lineno)))
-            elif isinstance(node, ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id in sym_set:
-                        ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
-            elif isinstance(node, ast.AnnAssign):
-                if isinstance(node.target, ast.Name) and node.target.id in sym_set:
-                    ranges.append((node.lineno, getattr(node, "end_lineno", node.lineno)))
-
-    # 3. Plages explicites
-    ranges.extend(line_ranges)
-    merged = _merge_ranges(ranges)
-    if not merged:
-        return ""
-    return extract_text_slices(source, merged)
+    slices, _ = extract_python_slices_with_confidence(source, symbols=symbols, line_ranges=line_ranges)
+    return slices
 
 
 def _has_open_fence(text: str) -> Optional[str]:
@@ -267,17 +395,22 @@ def build_context_pack(
             continue
 
         if cand.suffix == ".py":
-            slices, lang = extract_python_slices(file_content, spec["symbols"], spec["line_ranges"]), "python"
+            slices, confidence = extract_python_slices_with_confidence(
+                file_content, spec["symbols"], spec["line_ranges"]
+            )
+            lang = "python"
         else:
             ranges = spec["line_ranges"] or ([(1, CHANGELOG_HEAD_LINES)] if cand.name == "CHANGELOG.md" else [])
             slices = extract_text_slices(file_content, ranges) if ranges else ""
+            confidence = CONFIDENCE_INFERRED
             lang = "markdown" if cand.suffix == ".md" else "text"
         if slices.strip():
-            sections.append(f"## `{rel_str}`\n```{lang}\n{slices}\n```")
+            sections.append(f"## `{rel_str}` [{confidence}]\n```{lang}\n{slices}\n```")
 
     if not sections:
         return None
-    full_content = _truncate_markdown_bytes("# Context Pack (0 token LLM)\n\n" + "\n\n".join(sections) + "\n", max_bytes)
+    header = f"# Context Pack (0 token LLM)\n{PACK_LEGEND}\n\n"
+    full_content = _truncate_markdown_bytes(header + "\n\n".join(sections) + "\n", max_bytes)
     raw_dest = Path(output_path) if output_path else (wt / ".context_pack.md")
     if raw_dest.is_symlink() or is_symlink_or_junction(raw_dest):
         raise ValueError(f"Refusing context pack write to symlink: {raw_dest}")

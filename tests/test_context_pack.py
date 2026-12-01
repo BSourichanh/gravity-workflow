@@ -164,6 +164,62 @@ def other():
         self.assertIn("def label(self)", prop_slice)
         self.assertNotIn("@dataclass", prop_slice)
 
+    def test_extract_python_slices_with_confidence_extracted_and_inferred(self) -> None:
+        source = """import importlib
+import json
+import subprocess
+
+def clean_parse(raw: str):
+    return json.loads(raw)
+
+def dyn_getattr(obj, attr: str):
+    return getattr(obj, attr)
+
+def dyn_subprocess():
+    return subprocess.run(["echo", "ok"])
+
+def dyn_import(name: str):
+    return importlib.import_module(name)
+
+def dyn_eval(expr: str):
+    return eval(expr)
+
+def dyn_exec(code: str):
+    exec(code)
+
+def dyn_builtins(obj):
+    setattr(obj, "x", 1)
+    delattr(obj, "x")
+    return __import__("math")
+"""
+        slices, conf = context_pack.extract_python_slices_with_confidence(source, symbols=["clean_parse"])
+        self.assertEqual(conf, "EXTRACTED")
+        self.assertEqual(slices, context_pack.extract_python_slices(source, symbols=["clean_parse"]))
+        self.assertIn("def clean_parse", slices)
+
+        # ~L alone (even with top-level imports present) -> INFERRED
+        _, conf_lines = context_pack.extract_python_slices_with_confidence(source, line_ranges=[(5, 6)])
+        self.assertEqual(conf_lines, "INFERRED")
+
+        # Unresolved symbol + ~L -> INFERRED
+        _, conf_missing = context_pack.extract_python_slices_with_confidence(
+            source, symbols=["nonexistent"], line_ranges=[(5, 6)]
+        )
+        self.assertEqual(conf_missing, "INFERRED")
+
+        # Dynamic calls inside extracted node -> INFERRED
+        for dyn_sym in ("dyn_getattr", "dyn_subprocess", "dyn_import", "dyn_eval", "dyn_exec", "dyn_builtins"):
+            _, conf_dyn = context_pack.extract_python_slices_with_confidence(source, symbols=[dyn_sym])
+            self.assertEqual(conf_dyn, "INFERRED", f"Expected INFERRED for {dyn_sym}")
+
+        # SyntaxError fallback -> INFERRED
+        broken = "def broken(:\n    x = 1\n"
+        broken_slice, conf_broken = context_pack.extract_python_slices_with_confidence(
+            broken, symbols=["broken"], line_ranges=[(1, 2)]
+        )
+        self.assertEqual(conf_broken, "INFERRED")
+        self.assertIn("L1: def broken(:", broken_slice)
+
 
 class TestContextPackIO(WorkflowEnvTestCase):
     def test_build_context_pack_normal_and_output(self) -> None:
@@ -267,6 +323,71 @@ class TestContextPackIO(WorkflowEnvTestCase):
             with self.assertRaises(ValueError):
                 context_pack.build_context_pack(plan, wt, output_path=out_link)
             self.assertEqual(victim.read_text(encoding="utf-8"), "ORIGINAL")
+
+    def test_build_context_pack_confidence_badges_and_legend(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            (wt / "pure.py").write_text(
+                "import json\n\ndef ok():\n    return json.dumps({})\n", encoding="utf-8"
+            )
+            (wt / "lines_only.py").write_text("import os\n\nX = 1\nY = 2\n", encoding="utf-8")
+            (wt / "dyn.py").write_text(
+                "import importlib\n\ndef load(m):\n    return importlib.import_module(m)\n",
+                encoding="utf-8",
+            )
+            (wt / "broken.py").write_text("def bad(:\n    pass\n", encoding="utf-8")
+            (wt / "notes.md").write_text("# Notes\nSome text\n", encoding="utf-8")
+            (wt / "CHANGELOG.md").write_text("# Changelog\n## [Unreleased]\n", encoding="utf-8")
+
+            plan = wt / "task.md"
+            plan.write_text(
+                "## Ancres exactes\n"
+                "- `pure.py::ok`\n"
+                "- `lines_only.py (~L3-L4)`\n"
+                "- `dyn.py::load`\n"
+                "- `broken.py::bad (~L1-L2)`\n"
+                "- `notes.md (~L1-L2)`\n"
+                "- `CHANGELOG.md`\n",
+                encoding="utf-8",
+            )
+
+            out_pack = Path(tmp) / "pack.md"
+            res = context_pack.build_context_pack(plan, wt, output_path=out_pack)
+            self.assertIsNotNone(res)
+            content = out_pack.read_text(encoding="utf-8")
+            lines = content.splitlines()
+            self.assertEqual(lines[0], "# Context Pack (0 token LLM)")
+            self.assertEqual(
+                lines[1],
+                "> Légende : [EXTRACTED] = AST statique résolu ; [INFERRED] = plage ~L, repli texte ou appel dynamique.",
+            )
+            self.assertIn("## `pure.py` [EXTRACTED]", content)
+            self.assertIn("## `lines_only.py` [INFERRED]", content)
+            self.assertIn("## `dyn.py` [INFERRED]", content)
+            self.assertIn("## `broken.py` [INFERRED]", content)
+            self.assertIn("## `notes.md` [INFERRED]", content)
+            self.assertIn("## `CHANGELOG.md` [INFERRED]", content)
+
+    def test_build_context_pack_default_24k_byte_cap_and_fence_closure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp) / "wt"
+            wt.mkdir()
+            huge_body = "\n".join(f"    item_{i} = 'payload_{i}_" + ("x" * 60) + "'" for i in range(400))
+            (wt / "huge.py").write_text(f"def big_fn():\n{huge_body}\n", encoding="utf-8")
+
+            plan = wt / "task.md"
+            plan.write_text("## Ancres exactes\n- `huge.py::big_fn`\n", encoding="utf-8")
+
+            out_pack = Path(tmp) / "pack_24k.md"
+            res = context_pack.build_context_pack(plan, wt, output_path=out_pack)
+            self.assertIsNotNone(res)
+            raw = out_pack.read_bytes()
+            self.assertLessEqual(len(raw), 24_000)
+            decoded = raw.decode("utf-8")
+            self.assertIn("24000 octets", decoded)
+            self.assertIn("## `huge.py` [EXTRACTED]", decoded)
+            self.assertIsNone(context_pack._has_open_fence(decoded))
 
 
 if __name__ == "__main__":
