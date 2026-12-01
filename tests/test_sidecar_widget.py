@@ -315,6 +315,56 @@ class TestDashboardProviderSPI1(unittest.TestCase):
         self.assertEqual(hook_res["status"], "WARN")
         self.assertTrue(any("missing_hook.py" in w for w in hook_res["warnings"]))
 
+    def test_worktree_excluded_from_registry_and_dashboard_provider_ro(self) -> None:
+        import dashboard_provider  # noqa: E402
+
+        wt_gravity = self._base / "gravity-worktrees" / "artichaos-1-task"
+        wt_dot = self._base / "repo" / ".worktrees" / "feat"
+        normal_ws = self._base / "gravity-core"
+        for p in (wt_gravity, wt_dot, normal_ws):
+            p.mkdir(parents=True)
+
+        # 1. _register_active_workspace ignore tout worktree sans écrire live_workspaces.json
+        state_writer.update_live_state(stage="testing", workspace_root=wt_gravity)
+        state_writer.update_live_state(stage="testing", workspace_root=wt_dot)
+        reg_file = self._wf_home / "live_workspaces.json"
+        self.assertFalse(reg_file.exists())
+
+        # Un workspace normal est bien enregistré
+        state_writer.update_live_state(stage="planning", progress="1/3", workspace_root=normal_ws)
+        self.assertTrue(reg_file.is_file())
+        reg_data = json.loads(reg_file.read_text(encoding="utf-8"))
+        self.assertEqual(len(reg_data["workspaces"]), 1)
+        self.assertEqual(Path(reg_data["workspaces"][0]["workspace_path"]).resolve(), normal_ws.resolve())
+
+        # 2. dashboard_provider._load_registered_workspaces_ro filtre les résidus worktree de live_workspaces.json
+        wt_state = self._wf_home / "workspaces" / state_writer.workspace_slug_hash(wt_gravity) / "live_state.json"
+        reg_data["workspaces"].insert(0, {
+            "workspace_path": str(wt_gravity),
+            "workspace": str(wt_gravity),
+            "state_path": str(wt_state),
+            "updated_at": "2099-01-01T00:00:00+00:00",
+        })
+        reg_file.write_text(json.dumps(reg_data), encoding="utf-8")
+
+        view = dashboard_provider.get_workflow_view(workflow_home=self._wf_home, registry_path=reg_file)
+        self.assertEqual(len(view["workspaces"]), 1)
+        self.assertEqual(Path(view["workspaces"][0]["workspace_path"]).resolve(), normal_ws.resolve())
+        self.assertEqual(Path(view["selected_workspace"]["workspace_path"]).resolve(), normal_ws.resolve())
+        self.assertEqual(view["stage"], "planning")
+
+        # 3. dashboard_provider._scan_workspaces_dir_ro filtre aussi les worktrees quand live_workspaces.json est absent
+        reg_file.unlink()
+        for wt_path in (wt_gravity, wt_dot):
+            wt_dir = self._wf_home / "workspaces" / state_writer.workspace_slug_hash(wt_path)
+            (wt_dir / "profile.json").write_text(
+                json.dumps({"workspace": str(wt_path), "current_level": "deep"}),
+                encoding="utf-8",
+            )
+        scan_view = dashboard_provider.get_workflow_view(workflow_home=self._wf_home, registry_path=reg_file)
+        self.assertEqual(len(scan_view["workspaces"]), 1)
+        self.assertEqual(scan_view["workspaces"][0]["workspace_path"], state_writer.workspace_slug_hash(normal_ws))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

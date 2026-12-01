@@ -3,8 +3,11 @@
 
 import datetime
 import json
+import os
+import re
 import sys
 from pathlib import Path
+from typing import Any, Callable, Optional
 
 HOOKS_DIR = Path(__file__).resolve().parent
 PLUGIN_ROOT = HOOKS_DIR.parent
@@ -12,6 +15,57 @@ OBS_DIR = PLUGIN_ROOT / "observability"
 for _p in (str(PLUGIN_ROOT), str(OBS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+_GRAVITY_CORE_ONLY_RE = re.compile(r"^/gravity(?::gravity)?(?:\s+(.*))?$", re.IGNORECASE | re.DOTALL)
+_GRAVITY_CONSULTATIVE_SUBCMDS = frozenset({"status", "doctor", "dashboard", "modules", "help", "overview"})
+_WORKFLOW_RELEVANT_CMD_RE = re.compile(
+    r"^/(?:gravity-workflow(?::gravity-workflow)?|gravity-architect(?::gravity-architect)?|gravity-bridge(?::gravity-bridge)?|caveman(?::caveman)?)(?:\s|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_relevant_user_prompt(raw: Any, normalize_fn: Callable[[Optional[str]], str]) -> bool:
+    """Return True when a USER_INPUT invokes a non-consultative Gravity command or /caveman."""
+    txt = normalize_fn(raw if isinstance(raw, str) else str(raw or ""))
+    if not txt:
+        return False
+    if _WORKFLOW_RELEVANT_CMD_RE.match(txt):
+        return True
+    if (m_core := _GRAVITY_CORE_ONLY_RE.match(txt)) is not None:
+        rest = (m_core.group(1) or "").strip()
+        if not rest or rest.split(None, 1)[0].strip().lower() in _GRAVITY_CONSULTATIVE_SUBCMDS:
+            return False
+        return True
+    return False
+
+
+def _resolve_existing_transcript(
+    event: dict[str, Any],
+    *,
+    first_not_none_fn: Callable[..., Any],
+    resolve_cid_fn: Callable[[Optional[dict[str, Any]]], Optional[str]],
+    is_symlink_fn: Callable[[Any], bool],
+    ensure_no_symlink_under_fn: Callable[[Any, Any], Path],
+) -> Optional[Path]:
+    """Return an existing safe transcript file from transcriptPath or ANTIGRAVITY_BRAIN_DIR, else None."""
+    raw_tp = first_not_none_fn(event.get("transcriptPath"), event.get("transcript_path"))
+    if isinstance(raw_tp, str) and raw_tp.strip():
+        cand = Path(raw_tp.strip()).expanduser()
+        if is_symlink_fn(cand) or cand.is_file():
+            return cand
+    env_brain = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    cid = resolve_cid_fn(event)
+    if env_brain and cid and "/" not in cid and "\\" not in cid and cid not in (".", ".."):
+        brain_dir = Path(env_brain).expanduser()
+        if brain_dir.is_dir() and not is_symlink_fn(brain_dir):
+            cand = brain_dir / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            try:
+                safe_cand = ensure_no_symlink_under_fn(brain_dir, cand)
+            except (OSError, ValueError):
+                return None
+            if safe_cand.is_file():
+                return safe_cand
+    return None
 
 
 def main() -> int:
@@ -21,7 +75,17 @@ def main() -> int:
             emit_ok,
             first_not_none,
             read_stdin_text,
+            resolve_conversation_id,
             resolve_workspace_root,
+        )
+        from _shared.path_safety import (  # type: ignore[import-not-found]
+            ensure_no_symlink_or_junction_under,
+            is_symlink_or_junction,
+        )
+        from _shared.transcript_reader import (  # type: ignore[import-not-found]
+            is_worktree_path,
+            normalize_user_prompt,
+            parse_transcript_steps,
         )
         from profile_engine import (  # type: ignore[import-not-found]
             evolve_on_stop,
@@ -56,6 +120,29 @@ def main() -> int:
         )
         if ws_root is None:
             ws_root = Path.cwd()
+        try:
+            resolved_ws = str(ws_root.resolve())
+        except OSError:
+            resolved_ws = str(ws_root)
+        if is_worktree_path(str(ws_root)) or is_worktree_path(resolved_ws):
+            emit_ok()
+            return 0
+
+        transcript_file = _resolve_existing_transcript(
+            event,
+            first_not_none_fn=first_not_none,
+            resolve_cid_fn=resolve_conversation_id,
+            is_symlink_fn=is_symlink_or_junction,
+            ensure_no_symlink_under_fn=ensure_no_symlink_or_junction_under,
+        )
+        if transcript_file is not None:
+            has_relevant = any(
+                obj.get("type") == "USER_INPUT" and _is_relevant_user_prompt(obj.get("content"), normalize_user_prompt)
+                for obj in parse_transcript_steps(transcript_file)
+            )
+            if not has_relevant:
+                emit_ok()
+                return 0
 
         preset = get_active_preset(ws_root)
         entry = {

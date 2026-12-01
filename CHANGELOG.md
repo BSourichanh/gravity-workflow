@@ -27,6 +27,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Contexte diff configurable dans `_read_worktree_patch(context_lines=3)` avec défaut `DEFAULT_DIFF_CONTEXT_LINES = 6` dans `swarm_wave.py diff` (`--context-lines`).
   - Déclaration de `"context_pack"` dans `WORKFLOW_LOCAL_MODULES` (`plugin_validator.py`).
 
+### Fixed
+- **`TASK-WF-06` — Isolation des worktrees & garde transcript sur `Stop` (`plugin/observability/state_writer.py`, `plugin/scripts/dashboard_provider.py`, `plugin/hooks/stop_session_logger.py`, `tests/test_hooks_runtime.py`, `tests/test_sidecar_widget.py`):**
+  - Blocage de l'enregistrement des worktrees dans `live_workspaces.json` via `_shared.transcript_reader.is_worktree_path` dans `state_writer._register_active_workspace`.
+  - Filtrage RO des entrées worktree résiduelles dans `dashboard_provider.py` (`_load_registered_workspaces_ro`, `_scan_workspaces_dir_ro`).
+  - Garde dans `stop_session_logger.py::main` quittant en no-op (`{}`) sur worktree ou lorsque le transcript présent sur disque (`transcriptPath` ou `$ANTIGRAVITY_BRAIN_DIR/<cid>/.system_generated/logs/transcript.jsonl`) ne contient aucune commande Gravity (`/gravity-workflow`, `/gravity-architect`, `/gravity-bridge`, `/gravity <non-consultatif>`) ni `/caveman`, tout en préservant le repli sans transcript et le `PreToolUse` fail-closed global (`pre_tool_guard.py`).
+
 ## [0.5.0] - 2026-11-27
 
 ### Fixed

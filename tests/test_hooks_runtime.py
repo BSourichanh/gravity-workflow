@@ -535,6 +535,132 @@ class TestHooksRuntime(WorkflowEnvTestCase):
                 self.assertTrue(out.get("reason"))
                 self.assertFalse((ws / ".agents").exists())
 
+    def test_stop_session_logger_ignores_worktrees_and_non_gravity_transcripts(self) -> None:
+        stop_hook = PLUGIN_ROOT / "hooks/stop_session_logger.py"
+        guard = PLUGIN_ROOT / "hooks/pre_tool_guard.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wf_home = base / "wf_home"
+            brain_dir = base / "brain"
+            brain_dir.mkdir()
+            env = dict(os.environ)
+            env["GRAVITY_WORKFLOW_HOME"] = str(wf_home)
+            env["ANTIGRAVITY_BRAIN_DIR"] = str(brain_dir)
+            for k in ("GRAVITY_WORKFLOW_SKIP_REGISTRY", "GRAVITY_WORKFLOW_STATE_PATH", "GRAVITY_WORKFLOW_REGISTRY_PATH"):
+                env.pop(k, None)
+
+            def _write_transcript(path: Path, prompts: list[str]) -> None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lines = [
+                    json.dumps({"type": "USER_INPUT", "step_index": idx, "content": prompt})
+                    for idx, prompt in enumerate(prompts)
+                ]
+                path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+            def _run_stop(payload: dict) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, "-I", "-B", str(stop_hook)],
+                    input=json.dumps(payload),
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    cwd=str(base),
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+
+            # 1. Worktree ignoré même si le transcript contient /gravity-workflow
+            wt_ws = base / "gravity-worktrees" / "gravity-workflow-1-demo"
+            wt_ws.mkdir(parents=True)
+            wt_tx = base / "tx_wt.jsonl"
+            _write_transcript(wt_tx, ["/gravity-workflow quick"])
+            proc_wt = _run_stop({"cwd": str(wt_ws), "fullyIdle": True, "conversationId": "c-wt", "transcriptPath": str(wt_tx)})
+            self.assertEqual(proc_wt.returncode, 0, proc_wt.stderr)
+            self.assertEqual(proc_wt.stdout.strip(), "{}")
+            self.assertFalse((wf_home / "workspaces").exists())
+            self.assertFalse((wf_home / "live_workspaces.json").exists())
+
+            # pre_tool_guard reste fail-closed sur worktree sans polluer live_workspaces.json
+            env_guard = dict(env)
+            wf_home_guard = base / "wf_home_guard"
+            env_guard["GRAVITY_WORKFLOW_HOME"] = str(wf_home_guard)
+            proc_guard_wt = subprocess.run(
+                [sys.executable, "-I", "-B", str(guard)],
+                input=json.dumps({"cwd": str(wt_ws), "conversationId": "c-wt", "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force"}}}),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                cwd=str(base),
+                env=env_guard,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc_guard_wt.returncode, 0, proc_guard_wt.stderr)
+            self.assertEqual(json.loads(proc_guard_wt.stdout.strip())["decision"], "deny")
+            self.assertFalse((wf_home_guard / "live_workspaces.json").exists())
+
+            # 2. Transcript sur disque non-Gravity (ou /gravity consultatif) -> no-op (0 écriture)
+            plain_ws = base / "artichaos"
+            plain_ws.mkdir()
+            for idx, prompts in enumerate((
+                ["Fix CSS padding"],
+                ["/gravity"],
+                ["/gravity status"],
+                ["/gravity-metrics status"],
+                [],
+            )):
+                tx_file = base / f"tx_non_gravity_{idx}.jsonl"
+                _write_transcript(tx_file, prompts)
+                proc_ng = _run_stop({"cwd": str(plain_ws), "fullyIdle": True, "conversationId": f"c-ng-{idx}", "transcriptPath": str(tx_file)})
+                self.assertEqual(proc_ng.returncode, 0, proc_ng.stderr)
+                self.assertEqual(proc_ng.stdout.strip(), "{}")
+            self.assertFalse((wf_home / "workspaces").exists())
+            self.assertFalse((wf_home / "live_workspaces.json").exists())
+
+            # 3. Résolution via ANTIGRAVITY_BRAIN_DIR/<cid>/.system_generated/logs/transcript.jsonl (non-Gravity -> no-op)
+            cid_ng = "cid-brain-ng"
+            _write_transcript(brain_dir / cid_ng / ".system_generated" / "logs" / "transcript.jsonl", ["Explain git rebase"])
+            proc_brain_ng = _run_stop({"cwd": str(plain_ws), "fullyIdle": True, "conversationId": cid_ng})
+            self.assertEqual(proc_brain_ng.returncode, 0, proc_brain_ng.stderr)
+            self.assertEqual(proc_brain_ng.stdout.strip(), "{}")
+            self.assertFalse((wf_home / "workspaces").exists())
+
+            # 4. Transcript avec commande Gravity (/gravity-workflow, /gravity-architect, /gravity-bridge, /gravity init) ou /caveman -> journalisé
+            prev_wf_env = os.environ.get("GRAVITY_WORKFLOW_HOME")
+            os.environ["GRAVITY_WORKFLOW_HOME"] = str(wf_home)
+            try:
+                for idx, prompt in enumerate((
+                    "<USER_REQUEST>\n/gravity-workflow quick\n</USER_REQUEST>",
+                    "/gravity-architect status",
+                    "/gravity-bridge sync",
+                    "/gravity init",
+                    "/caveman full",
+                )):
+                    ws_ok = base / f"repo_ok_{idx}"
+                    ws_ok.mkdir()
+                    tx_ok = base / f"tx_ok_{idx}.jsonl"
+                    _write_transcript(tx_ok, [prompt])
+                    proc_ok = _run_stop({"cwd": str(ws_ok), "fullyIdle": True, "conversationId": f"c-ok-{idx}", "transcriptPath": str(tx_ok)})
+                    self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+                    self.assertEqual(proc_ok.stdout.strip(), "{}")
+                    self.assertTrue(state_writer.resolve_runs_log_path(ws_ok).is_file(), f"runs.jsonl absent pour {prompt!r}")
+                    self.assertTrue(state_writer.resolve_profile_storage_path(ws_ok).is_file(), f"profile.json absent pour {prompt!r}")
+
+                ws_brain_ok = base / "repo_brain_ok"
+                ws_brain_ok.mkdir()
+                cid_ok = "cid-brain-caveman"
+                _write_transcript(brain_dir / cid_ok / ".system_generated" / "logs" / "transcript.jsonl", ["/caveman"])
+                proc_brain_ok = _run_stop({"cwd": str(ws_brain_ok), "fullyIdle": True, "conversationId": cid_ok})
+                self.assertEqual(proc_brain_ok.returncode, 0, proc_brain_ok.stderr)
+                self.assertEqual(proc_brain_ok.stdout.strip(), "{}")
+                self.assertTrue(state_writer.resolve_runs_log_path(ws_brain_ok).is_file())
+            finally:
+                if prev_wf_env is None:
+                    os.environ.pop("GRAVITY_WORKFLOW_HOME", None)
+                else:
+                    os.environ["GRAVITY_WORKFLOW_HOME"] = prev_wf_env
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

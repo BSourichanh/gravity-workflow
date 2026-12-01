@@ -17,6 +17,7 @@ if str(PLUGIN_ROOT) not in sys.path:
 
 from _shared.atomic_io import append_jsonl_atomic, write_json_atomic  # noqa: E402
 from _shared.file_lock import exclusive_file_lock as _shared_exclusive_file_lock  # noqa: E402
+from _shared.transcript_reader import is_worktree_path  # noqa: E402
 
 
 def resolve_workflow_home() -> Path:
@@ -141,6 +142,9 @@ def _register_active_workspace(ws_root: Path, state_file: Path) -> None:
     if os.environ.get("GRAVITY_WORKFLOW_SKIP_REGISTRY") == "1":
         return
     try:
+        resolved_ws = str(ws_root.resolve())
+        if is_worktree_path(str(ws_root)) or is_worktree_path(resolved_ws):
+            return
         reg_path = resolve_registry_path()
         reg_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = reg_path.with_suffix(".lock")

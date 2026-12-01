@@ -25,6 +25,7 @@ from _shared.path_safety import (  # noqa: E402
     is_symlink_or_junction,
     safe_home_dir,
 )
+from _shared.transcript_reader import is_worktree_path  # noqa: E402
 
 try:
     import metrics_signals as _metrics_signals  # type: ignore[import-not-found]
@@ -149,6 +150,8 @@ def _load_registered_workspaces_ro(reg_file: Path, warnings: list[str]) -> list[
             warnings.append(f"Ignored symlink or junction live_state.json entry: {sp}.")
             continue
         ws_path = str(entry.get("workspace_path") or entry.get("workspace") or "").strip() or str(sp.parent)
+        if is_worktree_path(ws_path):
+            continue
         valid.append({
             "workspace_path": ws_path, "workspace": ws_path, "state_path": str(sp),
             "updated_at": str(entry.get("updated_at") or ""), "exists": sp.is_file(), "source": "registry",
@@ -178,6 +181,8 @@ def _scan_workspaces_dir_ro(wf_home: Path, warnings: list[str]) -> list[dict[str
             pdata = _read_json_ro(profile_file, warnings)
             if isinstance(pdata, dict) and isinstance(pdata.get("workspace"), str) and pdata["workspace"].strip():
                 ws_path = pdata["workspace"].strip()
+        if is_worktree_path(ws_path):
+            continue
         try:
             mtime_ns = probe.stat().st_mtime_ns
         except OSError:
