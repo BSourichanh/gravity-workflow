@@ -2,10 +2,11 @@
   "schema_version": 1,
   "source_repo": "gravity",
   "source_path": "shared/gravity_shared",
-  "generated_at": "2026-11-30T12:21:19Z",
+  "generated_at": "2026-12-02T23:18:44Z",
   "files": {
     "__init__.py": "ca90d689072a9e41f3b914866c9d6dff2a740c31ae8542e09df9d62de57f13c2",
     "atomic_io.py": "4e482388687c39942a3694ac0a3e3cd9156fcceb36c1d607c530dd7c4b1044b9",
+    "diaulos_reader.py": "d66442cd4cb93b1f221e2b6e2edf0b8eed2d0c1019bfed6066227ba3129e53cf",
     "file_lock.py": "2ff1d22c55a546dff01a411f247a793543c7bbf56c125d3b237eac7a7808e422",
     "hook_runtime.py": "f831e142e306eab61558ece40bf97b58285364f6f13b168edc9455df443b3025",
     "installer_core.py": "34776986757f091549f8f767ada8dfc22d320e2e81cd0b63d0580badb7adb523",

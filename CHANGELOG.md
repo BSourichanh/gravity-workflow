@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `capture_policy` (`commands: ["/gravity-workflow"]`, `exclude_subcommands: ["status", "evals", "init", "help"]`, `consultative_bypass: true`, `label_prefix: "workflow"`) while keeping all existing `module.json` v1 fields intact, with unit contract coverage in `tests/test_module_contract.py`.
 
 ### Changed
+- **`TASK-UX-28` — Durcissement adversarial `P1` du sous-agent `reviewer` (`plugin/agents/reviewer.md`, `tests/test_reviewer_adversarial.py`):**
+  - Ajout dans `## Protocole d'audit obligatoire` de la posture adversariale `P1` (*« trouve ce qui casse sans présumer le raisonnement de l'auteur »*), du contrôle anti-*happy-path* (`MAJOR` si un nouveau test censé couvrir un flux injecte l'état final au lieu de traverser la chaîne réelle) et du contrôle validation-avant-effets-de-bord (`MAJOR` si une mutation/consommation précède la validation), tout en préservant le frontmatter `read-only` strict, *Preuve ou Silence* et la règle de verdict `FAIL`/`PASS`.
+  - Ajout de la couverture unitaire dans `tests/test_reviewer_adversarial.py`.
 - **`TASK-AST-02` — Typage `[EXTRACTED]` / `[INFERRED]` dans `context_pack.py` (`plugin/workflows/context_pack.py`, `tests/test_context_pack.py`):**
   - Ajout du helper `extract_python_slices_with_confidence` conservant la rétrocompatibilité de `extract_python_slices` et distinguant `[EXTRACTED]` (AST statique résolu sans appel dynamique) de `[INFERRED]` (plages `~L` seules, repli `SyntaxError`, appels dynamiques `getattr`/`setattr`/`delattr`/`importlib.import_module`/`__import__`/`subprocess.*`/`eval`/`exec`, ou fichiers non-Python).
   - Ajout de la légende 1 ligne et des badges `[EXTRACTED]` / `[INFERRED]` par section dans `build_context_pack`, en préservant la troncature sûre `<= 24 000` octets UTF-8 et les garde-fous anti-traversal/anti-symlink.
