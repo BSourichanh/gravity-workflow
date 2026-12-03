@@ -3,8 +3,24 @@
 
 from .evaluator import evaluate_tool_call, inspect_workflow_code
 from .paths import is_harness_protected, matches_any, normalize_path
-from .python_ast import inspect_inline_python_code
-from .shell_parser import extract_command_head_and_args, split_shell_segments
+
+_LAZY_EXPORTS = {
+    "inspect_inline_python_code": ".python_ast",
+    "extract_command_head_and_args": ".shell_parser",
+    "split_shell_segments": ".shell_parser",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is not None:
+        import importlib
+
+        mod = importlib.import_module(mod_name, __name__)
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "evaluate_tool_call",

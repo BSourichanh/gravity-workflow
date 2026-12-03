@@ -2,7 +2,7 @@
   "schema_version": 1,
   "source_repo": "gravity",
   "source_path": "shared/gravity_shared",
-  "generated_at": "2026-12-02T23:18:44Z",
+  "generated_at": "2026-12-03T18:13:46Z",
   "files": {
     "__init__.py": "ca90d689072a9e41f3b914866c9d6dff2a740c31ae8542e09df9d62de57f13c2",
     "atomic_io.py": "4e482388687c39942a3694ac0a3e3cd9156fcceb36c1d607c530dd7c4b1044b9",
@@ -12,6 +12,7 @@
     "installer_core.py": "34776986757f091549f8f767ada8dfc22d320e2e81cd0b63d0580badb7adb523",
     "path_safety.py": "1b1223ca6b5cd07fdda5783af64751e3961c5baed2eed2b5935618c698a0c847",
     "signal_bus.py": "22f5cd670224d1036fe147879f00c6a54f528967f85ca4f28a9c47b05241b77d",
+    "token_efficiency.py": "7c98e1d0426810cbc803035d63ebd2ae945a1407e85d3d052c36fa8c98ff5c08",
     "transcript_reader.py": "e3c138f38a937f3f4ee25f6db6659f8d3883753df9cc6d03c4429abe039a427b",
     "validator_core.py": "be8a9380a1ddf5955c9177966237e6962723f44cf37bc4bfde2655944d6c6d53"
   }

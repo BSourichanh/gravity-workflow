@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Orchestration de l'évaluation shell, wrappers, pipes, heredocs, workflows et décisions fail-closed PreToolUse."""
 
-import base64
 from pathlib import Path
 import re
 import sys
@@ -39,7 +38,7 @@ def is_gravity_workspace(ws_root: Path) -> bool:
         or (ws_root / ".agents/gravity-workflow/PROGRESS.md").is_file()
     )
 
-from .constants import (
+from .constants import (  # noqa: E402
     DB_CLIENT_HEADS,
     DB_DESTRUCTIVE_RE,
     DIR_READ_TOOLS,
@@ -63,49 +62,19 @@ from .constants import (
     WRITE_PATH_KEYS,
     XARGS_VALUE_OPTS,
 )
-from .git_and_fs import (
-    _check_git_config_overrides,
-    _has_unquoted_secret_glob,
-    _is_db_destructive_segment,
-    _is_destructive_rm_segment,
-    _is_env_dump_segment,
-    _is_git_force_push,
-    _is_rm_rf_without_targets,
-    _is_search_or_git_literal_segment,
-    _segment_targets_harness,
-    _segment_targets_secret,
-)
-from .inline_scripts import (
-    _collect_ps_var_assignment,
-    _extract_inline_spec,
-    _extract_piped_literal_payload,
-    _get_stdin_interpreter_kind,
-    _inspect_inline_script_code,
-    _inspect_stdin_payload,
-)
-from .paths import (
+from .paths import (  # noqa: E402
     _get_hooks_dir,
     _is_destructive_target,
     _is_secret_matching_glob,
     is_harness_protected,
     matches_any,
 )
-from .python_ast import _inspect_python_ast, inspect_inline_python_code
-from .shell_parser import (
-    _argv_to_shell_cmd,
-    _extract_bash_herestring_payload,
-    _extract_command_head_args_rich,
-    _extract_posix_heredocs,
-    _extract_redirection_targets,
-    _find_unquoted_heredoc_ops,
-    _is_python_head,
-    _split_shell_chains,
-    extract_command_head_and_args,
-)
 
 
 def _try_decode_ps_encoded_command(b64_token: str) -> Optional[str]:
     """Décode si possible un payload Base64 PowerShell `-EncodedCommand` (UTF-16LE puis UTF-8)."""
+    import base64
+
     cleaned = b64_token.strip().strip("\"'")
     if not cleaned:
         return None
@@ -134,6 +103,8 @@ def _try_decode_ps_encoded_command(b64_token: str) -> Optional[str]:
 
 def _extract_xargs_inner_command(args: List[str]) -> str:
     """Extrait la commande interne passée à `xargs` en sautant les options `xargs`."""
+    from .shell_parser import _argv_to_shell_cmd
+
     i = 0
     n = len(args)
     while i < n:
@@ -162,6 +133,8 @@ def _inspect_find_segment(
     args: List[str], ws_root: Optional[Path], _depth: int
 ) -> Tuple[Optional[str], Optional[str]]:
     """Inspecte `find` (`-name` sensibles avec `-exec` + évaluation récursive des blocs `-exec`/`-ok`)."""
+    from .shell_parser import _argv_to_shell_cmd
+
     roots: List[str] = []
     name_patterns: List[str] = []
     exec_blocks: List[List[str]] = []
@@ -235,7 +208,11 @@ def _check_segment_inline_or_wrapper(
 
     args = [tok for tok, _, _ in rich_args]
     if head == "git":
+        from .git_and_fs import _check_git_config_overrides
+
         return _check_git_config_overrides(args, ws_root=ws_root, _depth=_depth)
+
+    from .inline_scripts import _extract_inline_spec
 
     inline_spec = _extract_inline_spec(head, rich_args)
     if inline_spec is not None:
@@ -247,6 +224,8 @@ def _check_segment_inline_or_wrapper(
             payloads = resolved_payloads
 
         if kind == "python":
+            from .python_ast import inspect_inline_python_code
+
             for code in payloads:
                 py_dec, py_reason = inspect_inline_python_code(
                     code, ws_root=ws_root, _depth=_depth
@@ -261,6 +240,8 @@ def _check_segment_inline_or_wrapper(
             return None, None
 
         if kind in ("node", "perl", "ruby"):
+            from .inline_scripts import _inspect_inline_script_code
+
             for code in payloads:
                 res = _inspect_inline_script_code(kind, code, ws_root=ws_root, _depth=_depth)
                 if res is not None and res[0] == "deny":
@@ -296,6 +277,9 @@ def _check_segment_inline_or_wrapper(
         return None, first_ask
 
     if head == "xargs":
+        from .git_and_fs import _is_rm_rf_without_targets
+        from .shell_parser import extract_command_head_and_args
+
         inner_cmd = _extract_xargs_inner_command(args)
         if inner_cmd and _depth < MAX_SUBSHELL_DEPTH:
             deny_reason, ask_reason = _evaluate_shell_command(
@@ -347,6 +331,8 @@ def _is_base64_decode_stage(stage: str, head: str, args: List[str]) -> bool:
             or (re.match(r"^-[A-Za-z]+$", arg) and ("d" in arg[1:] or "D" in arg[1:]))
             for arg in args
         )
+    from .git_and_fs import _is_search_or_git_literal_segment
+
     if not _is_search_or_git_literal_segment(head, args) and FROM_BASE64_RE.search(stage):
         return True
     return False
@@ -362,6 +348,17 @@ def _check_pipe_chain(
     consumed_literal_stages: Set[int] = set()
     if len(stages) < 2:
         return None, None, consumed_literal_stages
+
+    from .inline_scripts import (
+        _extract_piped_literal_payload,
+        _get_stdin_interpreter_kind,
+        _inspect_stdin_payload,
+    )
+    from .shell_parser import (
+        _extract_command_head_args_rich,
+        _extract_redirection_targets,
+        _is_python_head,
+    )
 
     stage_info: List[Tuple[str, str, List[Tuple[str, List[Tuple[str, str]], bool]], bool, List[str]]] = []
     for st in stages:
@@ -416,6 +413,29 @@ def _evaluate_shell_command(
     cmd: str, ws_root: Optional[Path] = None, _depth: int = 0
 ) -> Tuple[Optional[str], Optional[str]]:
     """Évalue une commande shell et retourne `(hard_deny_reason, heuristic_ask_reason)` (`deny` prioritaire)."""
+    from .git_and_fs import (
+        _has_unquoted_secret_glob,
+        _is_db_destructive_segment,
+        _is_destructive_rm_segment,
+        _is_env_dump_segment,
+        _is_git_force_push,
+        _segment_targets_harness,
+        _segment_targets_secret,
+    )
+    from .inline_scripts import (
+        _collect_ps_var_assignment,
+        _get_stdin_interpreter_kind,
+        _inspect_stdin_payload,
+    )
+    from .shell_parser import (
+        _extract_bash_herestring_payload,
+        _extract_command_head_args_rich,
+        _extract_posix_heredocs,
+        _find_unquoted_heredoc_ops,
+        _split_shell_chains,
+        extract_command_head_and_args,
+    )
+
     first_ask: Optional[str] = None
     cleaned_cmd, posix_heredocs = _extract_posix_heredocs(cmd)
     for header_line, heredoc_body, op_index in posix_heredocs:
@@ -502,7 +522,11 @@ def _evaluate_shell_command(
             if _is_db_destructive_segment(seg, head, args, has_db_client):
                 return "Suppression massive de base de données bloquée.", None
             if _is_env_dump_segment(seg, head, args):
-                return "Affichage global des variables d'environnement bloqué (anti-fuite secrets).", None
+                return (
+                    "Affichage global des variables d'environnement bloqué (anti-fuite secrets) "
+                    "(variables d'affichage autorisees via: printenv DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR).",
+                    None,
+                )
             if _segment_targets_harness(seg, head, rich_args, ws_root):
                 return "Tentative de modification des garde-fous Gravity bloquée.", None
             if _segment_targets_secret(seg, head, rich_args):
@@ -592,6 +616,8 @@ def inspect_workflow_code(
     code: str, ws_root: Optional[Path] = None
 ) -> Optional[Tuple[str, str]]:
     """Inspecte un script `run_workflow` pour secrets, `os.environ`, tamper harnais actif et actions destructrices."""
+    from .python_ast import _inspect_python_ast
+
     dec, reason = _inspect_python_ast(
         code,
         ws_root,
@@ -629,8 +655,6 @@ def evaluate_tool_call(
     args = tool.get("args") or {}
     if not isinstance(args, dict):
         return "force_ask", f"Arguments invalides pour l'outil '{name}' (fail-closed)."
-
-    gravity_ws = is_gravity_workspace(ws_root)
 
     if name in FILE_WRITE_TOOLS:
         for target in _collect_write_targets(args):
@@ -711,7 +735,7 @@ def evaluate_tool_call(
                 if pending_ask is None:
                     pending_ask = verdict[1]
 
-        if pending_ask and gravity_ws:
+        if pending_ask and is_gravity_workspace(ws_root):
             return "force_ask", pending_ask
 
     elif name in SHELL_TOOLS:
@@ -719,7 +743,7 @@ def evaluate_tool_call(
         deny_reason, ask_reason = _evaluate_shell_command(cmd, ws_root, _depth=0)
         if deny_reason:
             return "deny", deny_reason
-        if ask_reason and gravity_ws:
+        if ask_reason and is_gravity_workspace(ws_root):
             return "force_ask", ask_reason
 
     return "allow", None

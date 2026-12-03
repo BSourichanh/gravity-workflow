@@ -60,7 +60,7 @@ def main() -> int:
             read_stdin_text,
             resolve_workspace_root,
         )
-        from safety_policy import evaluate_tool_call  # type: ignore[import-not-found]
+        from policy.evaluator import evaluate_tool_call  # type: ignore[import-not-found]
     except Exception as exc:
         _fallback_emit(
             "force_ask",

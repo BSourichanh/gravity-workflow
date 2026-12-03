@@ -3,9 +3,11 @@
 
 import json
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -371,6 +373,173 @@ class TestSafetyPaths(unittest.TestCase):
                     work_dir,
                 )
                 self.assertEqual(dec_trav_rm, "deny")
+
+    def test_printenv_allowlist_and_env_dump_blocks(self) -> None:
+        hint = "(variables d'affichage autorisees via: printenv DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR)"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gravity_ws = make_gravity_workspace(base, "gravity_env")
+            plain_ws = base / "plain_env"
+            plain_ws.mkdir()
+
+            allowed_cmds = (
+                "printenv DISPLAY",
+                "printenv WAYLAND_DISPLAY",
+                "printenv XDG_RUNTIME_DIR",
+                "printenv TERM LANG LC_ALL PWD OSTYPE",
+                "printenv -0 DISPLAY WAYLAND_DISPLAY",
+                "printenv --null DISPLAY",
+            )
+            for ws in (gravity_ws, plain_ws):
+                for cmd in allowed_cmds:
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        ws,
+                    )
+                    self.assertEqual((dec, reason), ("allow", None), f"Faux positif sur {cmd}: {dec} ({reason})")
+
+            denied_env_cmds = (
+                "printenv",
+                "printenv -0",
+                "printenv SECRET_KEY",
+                "printenv DISPLAY SECRET_KEY",
+                "printenv --unknown DISPLAY",
+                "env",
+                "env | grep DISPLAY",
+            )
+            for ws in (gravity_ws, plain_ws):
+                for cmd in denied_env_cmds:
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        ws,
+                    )
+                    self.assertEqual(dec, "deny", f"Devrait bloquer {cmd}")
+                    self.assertIsNotNone(reason)
+                    assert reason is not None
+                    self.assertIn(hint, reason, f"Indice manquant pour {cmd}: {reason}")
+
+            dec_py, _ = safety_policy.evaluate_tool_call(
+                {
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 -c 'import os; print(os.environ)'"},
+                    }
+                },
+                gravity_ws,
+            )
+            self.assertEqual(dec_py, "deny")
+
+    def test_read_file_fast_path_lazy_imports_and_latency(self) -> None:
+        guard = PLUGIN_ROOT / "hooks" / "pre_tool_guard.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gravity_ws = make_gravity_workspace(base, "gravity_fast")
+            env = dict(os.environ)
+            env["GRAVITY_WORKFLOW_HOME"] = str(base / "wf_home")
+            env.pop("GRAVITY_WORKFLOW_STATE_PATH", None)
+            env["GRAVITY_WORKFLOW_SKIP_REGISTRY"] = "1"
+
+            # Fast-path secret & harness protections still enforced via pre_tool_guard.py
+            for tool_name, args in (
+                ("read_file", {"Path": ".env"}),
+                ("edit_file", {"Path": ".agents/hooks.json"}),
+            ):
+                proc = subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=json.dumps({"cwd": str(gravity_ws), "toolCall": {"name": tool_name, "args": args}}),
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    cwd=str(PLUGIN_ROOT),
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(json.loads(proc.stdout.strip()).get("decision"), "deny")
+
+            # Subprocess lazy-import check: read_file/edit_file must NOT load heavy AST/shell analyzers
+            forbidden_mods = (
+                "policy.python_ast",
+                "policy.python_ast_state",
+                "policy.python_ast_eval",
+                "policy.python_ast_cands",
+                "policy.python_ast_imports",
+                "policy.python_ast_flow",
+                "policy.python_ast_calls",
+                "policy.python_ast_readonly",
+                "policy.inline_scripts",
+                "policy.js_eval",
+                "policy.stdin_inspect",
+                "policy.shell_parser",
+                "policy.git_and_fs",
+                "ast",
+                "inspect",
+                "dataclasses",
+                "dis",
+            )
+            probe = (
+                f"import sys; sys.path.insert(0, {str(PLUGIN_ROOT)!r}); "
+                f"sys.path.insert(0, {str(PLUGIN_ROOT / 'hooks')!r}); "
+                "from policy.evaluator import evaluate_tool_call; "
+                "assert evaluate_tool_call({'toolCall': {'name': 'read_file', 'args': {'Path': 'README.md'}}})[0] == 'allow'; "
+                "assert evaluate_tool_call({'toolCall': {'name': 'read_file', 'args': {'Path': '.env'}}})[0] == 'deny'; "
+                "assert evaluate_tool_call({'toolCall': {'name': 'edit_file', 'args': {'Path': '.agents/hooks.json'}}})[0] == 'deny'; "
+                f"loaded = [m for m in {forbidden_mods!r} if m in sys.modules]; "
+                "assert not loaded, f'Eager heavy imports loaded: {loaded}'"
+            )
+            probe_proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", probe],
+                text=True,
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(probe_proc.returncode, 0, probe_proc.stderr)
+
+            # Subprocess latency check (< 50 ms median on read_file)
+            allow_payload = json.dumps(
+                {"cwd": str(gravity_ws), "toolCall": {"name": "read_file", "args": {"Path": "README.md"}}}
+            )
+            # Warmup for bytecode cache
+            warm = subprocess.run(
+                [sys.executable, str(guard)],
+                input=allow_payload,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                cwd=str(PLUGIN_ROOT),
+                env=env,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(warm.returncode, 0)
+            self.assertEqual(json.loads(warm.stdout.strip()).get("decision"), "allow")
+
+            samples_ms = []
+            for _ in range(7):
+                t0 = time.perf_counter()
+                run_proc = subprocess.run(
+                    [sys.executable, str(guard)],
+                    input=allow_payload,
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    cwd=str(PLUGIN_ROOT),
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+                samples_ms.append((time.perf_counter() - t0) * 1000.0)
+                self.assertEqual(run_proc.returncode, 0)
+                self.assertEqual(json.loads(run_proc.stdout.strip()).get("decision"), "allow")
+
+            median_ms = statistics.median(samples_ms)
+            self.assertLess(
+                median_ms,
+                50.0,
+                f"Latence médiane pre_tool_guard.py trop élevée: {median_ms:.2f} ms (samples={samples_ms})",
+            )
 
 
 if __name__ == "__main__":

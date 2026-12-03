@@ -601,11 +601,30 @@ def _segment_targets_harness(
     )
 
 
+SAFE_ENV_PRINTENV_VARS = frozenset(
+    {
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_RUNTIME_DIR",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "PWD",
+        "OSTYPE",
+    }
+)
+
+
 def _is_env_dump_segment(segment: str, head: str, args: List[str]) -> bool:
     """Détecte un dump des variables d'environnement dans un segment hors commandes de recherche/Git."""
     if _is_search_or_git_literal_segment(head, args):
         return False
-    if head in ("printenv", "get-variable"):
+    if head == "printenv":
+        positional = [a for a in args if a not in ("-0", "--null")]
+        if positional and all(a in SAFE_ENV_PRINTENV_VARS for a in positional):
+            return False
+        return True
+    if head == "get-variable":
         return True
     if head == "env":
         return True

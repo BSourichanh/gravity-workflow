@@ -13,6 +13,7 @@ description: Unified Gravity Workflow orchestrator: 3 profiles (quick, standard,
 - **Zero internal jargon & anti-overwrite:** never use artificial numbering (`Module XX`); never overwrite an existing file without a validated diff.
 - **Git & versioning (orchestrator only):** before `commit`/`push`/tag/release (human approval required), apply `.agents/rules/05-git-versioning.md` (dedicated branch, checks, Conventional Commits, SemVer + `CHANGELOG.md`, `vX.Y.Z` tags); forbidden to subagents and `swarm`.
 - **Context budget & native tools:** `AGENTS.md`/`GEMINI.md` + `always_on` rules `< 20 000` tokens (`<= 24 000` B/file). Call `run_workflow`, `swarm`, `ask_question`, `invoke_subagent` directly; suggest `/boost`, `/teamwork`, `/grill-me`, `/learn` to the user.
+- **Context hygiene:** delegate code/tests/`.png` reads to `/swarm`/subagents; batch routine Diaulos updates per milestone (send urgent blockers/questions at once); avoid `240–300 s` `schedule` timers.
 - **Python & profile:** use `python3`, `python`, or `py -3` per `PATH`; always route profile changes through `observability/profile_engine.py`.
 
 ## 1. 3-Axis Grammar & CLI (`profile_engine.py`)
