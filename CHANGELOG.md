@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Déclaration de `"context_pack"` dans `WORKFLOW_LOCAL_MODULES` (`plugin_validator.py`).
 
 ### Fixed
+- **`TASK-WF-07` — Tolérance aux jetons tilde non résolvables dans `plugin/hooks/policy/paths.py` (`plugin/hooks/policy/paths.py`, `tests/test_safety_paths.py`, `docs/safety-and-hooks.md`):**
+  - Extraction du helper `_resolve_candidate_path()` utilisant `os.path.expanduser()` avec capture `(OSError, ValueError, RuntimeError)` pour `_is_active_plugin_protected_path()` et `_is_active_plugin_root_path()`, supprimant les `RuntimeError`/`force_ask` intempestifs sur des jetons comme `~10.1` ou `~80-250` dans les commandes `python`/`python3` ou littéraux AST tout en préservant le blocage `deny` sur `~/` et les traversals `~10.1/../../...`.
+  - Ajout des tests unitaires et bout-en-bout (`pre_tool_guard.py`) dans `tests/test_safety_paths.py` et mise à jour de `docs/safety-and-hooks.md`.
 - **`TASK-WF-06` — Isolation des worktrees & garde transcript sur `Stop` (`plugin/observability/state_writer.py`, `plugin/scripts/dashboard_provider.py`, `plugin/hooks/stop_session_logger.py`, `tests/test_hooks_runtime.py`, `tests/test_sidecar_widget.py`):**
   - Blocage de l'enregistrement des worktrees dans `live_workspaces.json` via `_shared.transcript_reader.is_worktree_path` dans `state_writer._register_active_workspace`.
   - Filtrage RO des entrées worktree résiduelles dans `dashboard_provider.py` (`_load_registered_workspaces_ro`, `_scan_workspaces_dir_ro`).

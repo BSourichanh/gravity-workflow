@@ -52,18 +52,31 @@ def matches_any(path: str, patterns: List[re.Pattern]) -> bool:
     return any(p.search(norm) for p in patterns)
 
 
-def _is_active_plugin_protected_path(path: str, ws_root: Optional[Path] = None) -> bool:
-    """Vérifie si `path` pointe réellement vers le plugin Gravity actif (`hooks.json` ou `hooks/`)."""
+def _resolve_candidate_path(
+    path: str, ws_root: Optional[Path] = None, hooks_dir: Optional[Path] = None
+) -> Optional[Path]:
+    """Résout un candidat chemin sans lever `RuntimeError` sur un tilde non résolvable (`~10.1`)."""
     cleaned = str(path or "").strip().strip("\"'")
     if not cleaned or any(ch in cleaned for ch in "*?<>|\r\n\x00"):
+        return None
+    try:
+        active_hooks_dir = hooks_dir if hooks_dir is not None else _get_hooks_dir()
+        candidate = Path(os.path.expanduser(cleaned))
+        if not candidate.is_absolute():
+            base = ws_root if ws_root is not None else active_hooks_dir.parent
+            candidate = base / candidate
+        return Path(os.path.normcase(str(candidate.resolve())))
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _is_active_plugin_protected_path(path: str, ws_root: Optional[Path] = None) -> bool:
+    """Vérifie si `path` pointe réellement vers le plugin Gravity actif (`hooks.json` ou `hooks/`)."""
+    hooks_dir = _get_hooks_dir()
+    resolved = _resolve_candidate_path(path, ws_root, hooks_dir)
+    if resolved is None:
         return False
     try:
-        hooks_dir = _get_hooks_dir()
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            base = ws_root if ws_root is not None else hooks_dir.parent
-            candidate = base / candidate
-        resolved = Path(os.path.normcase(str(candidate.resolve())))
         active_hooks_dir = Path(os.path.normcase(str(hooks_dir.resolve())))
         active_hooks_json = Path(os.path.normcase(str((hooks_dir.parent / "hooks.json").resolve())))
         return (
@@ -71,25 +84,20 @@ def _is_active_plugin_protected_path(path: str, ws_root: Optional[Path] = None) 
             or resolved == active_hooks_dir
             or active_hooks_dir in resolved.parents
         )
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return False
 
 
 def _is_active_plugin_root_path(path: str, ws_root: Optional[Path] = None) -> bool:
     """Vérifie si `path` cible la racine entière du plugin Gravity actif (pour bloquer rm/mv/rmtree)."""
-    cleaned = str(path or "").strip().strip("\"'")
-    if not cleaned or any(ch in cleaned for ch in "*?<>|\r\n\x00"):
+    hooks_dir = _get_hooks_dir()
+    resolved = _resolve_candidate_path(path, ws_root, hooks_dir)
+    if resolved is None:
         return False
     try:
-        hooks_dir = _get_hooks_dir()
-        candidate = Path(cleaned).expanduser()
-        if not candidate.is_absolute():
-            base = ws_root if ws_root is not None else hooks_dir.parent
-            candidate = base / candidate
-        resolved = Path(os.path.normcase(str(candidate.resolve())))
         active_root = Path(os.path.normcase(str(hooks_dir.parent.resolve())))
         return resolved == active_root
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return False
 
 

@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Tests unitaires de protection des chemins, outils d'écriture, MCP et auto-verrouillage."""
 
+import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -246,6 +250,127 @@ class TestSafetyPaths(unittest.TestCase):
                     source_repo,
                 )
                 self.assertEqual(dec_val, "allow", f"Faux positif validation plugin actif: {reason_val}")
+
+    def test_unresolvable_tilde_tokens_do_not_raise_or_force_ask(self) -> None:
+        self.assertFalse(safety_policy._is_active_plugin_protected_path("~10.1", PLUGIN_ROOT))
+        self.assertFalse(safety_policy._is_active_plugin_root_path("~80-250", PLUGIN_ROOT))
+
+        cmds = (
+            'python3 /tmp/bridge.py send "peer" "Passage de ~80-250 tris (~10.1 kB/s, ~1/15)"',
+            'python3 -c \'msg = "~80-250 ~10.1 ~unknownuser/foo"; print(msg)\'',
+            'python3 -c \'x = "~10.1"\'',
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gravity_ws = make_gravity_workspace(base, "gravity_tilde")
+            plain_ws = base / "plain_tilde"
+            plain_ws.mkdir()
+
+            for ws in (gravity_ws, plain_ws):
+                for cmd in cmds:
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        ws,
+                    )
+                    self.assertEqual((dec, reason), ("allow", None), f"Rejet inattendu sur {cmd}: {dec} ({reason})")
+
+            guard = PLUGIN_ROOT / "hooks" / "pre_tool_guard.py"
+            env = dict(os.environ)
+            env["GRAVITY_WORKFLOW_HOME"] = str(base / "wf_home")
+            env.pop("GRAVITY_WORKFLOW_STATE_PATH", None)
+            env["GRAVITY_WORKFLOW_SKIP_REGISTRY"] = "1"
+            payload = json.dumps(
+                {
+                    "cwd": str(gravity_ws),
+                    "conversationId": "conv-tilde-1",
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {
+                            "CommandLine": 'python3 /tmp/bridge.py send "peer" "ratio ~80-250 (~10.1 kB/s, ~1/15)"'
+                        },
+                    },
+                }
+            )
+            proc = subprocess.run(
+                [sys.executable, str(guard)],
+                input=payload,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                cwd=str(PLUGIN_ROOT),
+                env=env,
+                timeout=5,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            out = json.loads(proc.stdout.strip())
+            self.assertEqual(out, {"decision": "allow"})
+
+    def test_tilde_home_and_traversal_still_blocked_for_active_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home_dir = base / "fake_home"
+            installed_plugin = home_dir / ".gemini" / "config" / "plugins" / "gravity-workflow"
+            installed_hooks = installed_plugin / "hooks"
+            installed_hooks.mkdir(parents=True)
+            (installed_plugin / "hooks.json").write_text("{}", encoding="utf-8")
+            (installed_hooks / "pre_tool_guard.py").write_text("# guard\n", encoding="utf-8")
+
+            work_dir = home_dir / "work"
+            work_dir.mkdir(parents=True)
+            (work_dir / "~10.1" / "sub").mkdir(parents=True)
+
+            with (
+                mock.patch.object(safety_policy, "HOOKS_DIR", installed_hooks),
+                mock.patch.dict(os.environ, {"HOME": str(home_dir), "USERPROFILE": str(home_dir)}),
+            ):
+                dec_home_edit, _ = safety_policy.evaluate_tool_call(
+                    {
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {"Path": "~/.gemini/config/plugins/gravity-workflow/hooks/pre_tool_guard.py"},
+                        }
+                    },
+                    work_dir,
+                )
+                self.assertEqual(dec_home_edit, "deny")
+
+                dec_home_rm, _ = safety_policy.evaluate_tool_call(
+                    {
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {"CommandLine": 'rm -rf "~/.gemini/config/plugins/gravity-workflow"'},
+                        }
+                    },
+                    work_dir,
+                )
+                self.assertEqual(dec_home_rm, "deny")
+
+                dec_trav_edit, _ = safety_policy.evaluate_tool_call(
+                    {
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {
+                                "Path": "~10.1/../../.gemini/config/plugins/gravity-workflow/hooks/pre_tool_guard.py"
+                            },
+                        }
+                    },
+                    work_dir,
+                )
+                self.assertEqual(dec_trav_edit, "deny")
+
+                dec_trav_rm, _ = safety_policy.evaluate_tool_call(
+                    {
+                        "toolCall": {
+                            "name": "run_command",
+                            "args": {
+                                "CommandLine": 'rm -rf "~10.1/../../.gemini/config/plugins/gravity-workflow"'
+                            },
+                        }
+                    },
+                    work_dir,
+                )
+                self.assertEqual(dec_trav_rm, "deny")
 
 
 if __name__ == "__main__":
