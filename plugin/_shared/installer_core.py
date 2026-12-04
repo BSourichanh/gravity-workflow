@@ -22,6 +22,8 @@ from .hook_runtime import configure_utf8_stdio
 from .path_safety import ensure_safe_dir, is_symlink_or_junction, safe_home_dir, unlink_or_rmdir_link
 
 COPY_IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo", ".DS_Store")
+DEFAULT_SUBPROCESS_TIMEOUT_S = 60.0
+AGY_SUBPROCESS_TIMEOUT_S = 120.0
 CORE_INSTALL_FLAGS: tuple[str, ...] = (
     "--scope", "--workspace", "--target", "--method", "--force",
     "--skip-validate", "--strict", "--no-fix-python", "--dry-run", "--check", "--uninstall",
@@ -159,9 +161,24 @@ def resolve_target_dir(
     return _to_path(os.path.abspath(os.path.join(os.path.realpath(os.path.abspath(_expand_user_str(workspace))), ".agents", "plugins", plugin_name)))
 
 
-def _run_subprocess(cmd: list[str], *, dont_write_bytecode: bool = False, extra_env: Optional[dict[str, str]] = None, timeout: Optional[float] = None) -> subprocess.CompletedProcess[str]:
+def _run_subprocess(
+    cmd: list[str],
+    *,
+    dont_write_bytecode: bool = False,
+    extra_env: Optional[dict[str, str]] = None,
+    timeout: Optional[float] = DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> subprocess.CompletedProcess[str]:
     env = {**os.environ, **({"PYTHONDONTWRITEBYTECODE": "1"} if dont_write_bytecode else {}), **(extra_env or {})} if (dont_write_bytecode or extra_env) else None
-    return subprocess.run(cmd, env=env, shell=False, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout, check=False)
+    try:
+        return subprocess.run(cmd, env=env, shell=False, text=True, encoding="utf-8", errors="replace", capture_output=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        timeout_msg = f"Command timed out after {timeout}s: {' '.join(cmd)}"
+        stderr = f"{err.rstrip()}\n{timeout_msg}".strip() if err.strip() else timeout_msg
+        return subprocess.CompletedProcess(args=cmd, returncode=124, stdout=out, stderr=stderr)
+    except OSError as exc:
+        return subprocess.CompletedProcess(args=cmd, returncode=127, stdout="", stderr=str(exc))
 
 def _proc_ok(proc: subprocess.CompletedProcess[str], err_msg: str) -> bool:
     if proc.stdout and proc.stdout.strip():
@@ -171,18 +188,28 @@ def _proc_ok(proc: subprocess.CompletedProcess[str], err_msg: str) -> bool:
     return True if proc.returncode == 0 else bool(_err(err_msg) and False)
 
 
-def run_plugin_validation(plugin_dir: Union[str, Path], spec: Optional[InstallSpec] = None) -> subprocess.CompletedProcess[str]:
+def run_plugin_validation(
+    plugin_dir: Union[str, Path],
+    spec: Optional[InstallSpec] = None,
+    *,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> subprocess.CompletedProcess[str]:
     """Run strict validator against a staged or installed plugin directory."""
     p_str = os.fspath(plugin_dir)
     cmd = spec.validate_cmd_builder(_to_path(p_str)) if (spec and spec.validate_cmd_builder) else [sys.executable, "-B", os.path.join(p_str, "scripts", "validate.py"), "--plugin-root", p_str, "--strict"]
-    return _run_subprocess(cmd, dont_write_bytecode=True)
+    return _run_subprocess(cmd, dont_write_bytecode=True, timeout=timeout)
 
 
-def run_fix_python_cmd(plugin_dir: Union[str, Path], spec: Optional[InstallSpec] = None) -> subprocess.CompletedProcess[str]:
+def run_fix_python_cmd(
+    plugin_dir: Union[str, Path],
+    spec: Optional[InstallSpec] = None,
+    *,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_S,
+) -> subprocess.CompletedProcess[str]:
     """Adapt 'python3' references to 'python' or 'py -3' on staged Windows copies."""
     p_str = os.fspath(plugin_dir)
     cmd = spec.fix_python_cmd_builder(_to_path(p_str)) if (spec and spec.fix_python_cmd_builder) else [sys.executable, "-B", os.path.join(p_str, "scripts", "validate.py"), "--plugin-root", p_str, "--fix-python-cmd"]
-    return _run_subprocess(cmd, dont_write_bytecode=True)
+    return _run_subprocess(cmd, dont_write_bytecode=True, timeout=timeout)
 
 
 def _best_effort_remove(path_str: str) -> bool:
@@ -429,7 +456,13 @@ def install_copy(
     return 0
 
 
-def install_agy(spec: InstallSpec, *, dry_run: bool = False, strict: bool = False) -> int:
+def install_agy(
+    spec: InstallSpec,
+    *,
+    dry_run: bool = False,
+    strict: bool = False,
+    timeout: float = AGY_SUBPROCESS_TIMEOUT_S,
+) -> int:
     """Validate and install plugin using the Antigravity CLI ('agy')."""
     display, src_str = spec.display_name or spec.plugin_name, os.fspath(spec.plugin_source)
     if not (agy_bin := shutil.which("agy")):
@@ -438,15 +471,29 @@ def install_agy(spec: InstallSpec, *, dry_run: bool = False, strict: bool = Fals
     if dry_run:
         print(f"[DRY-RUN] {' '.join(val_cmd)}\n[DRY-RUN] {agy_bin} plugin install {src_str}")
         return 0
-    if not _proc_ok(_run_subprocess(val_cmd), "'agy plugin validate' failed.") or not _proc_ok(_run_subprocess([agy_bin, "plugin", "install", src_str]), "'agy plugin install' failed."):
-        return 1
+    try:
+        val_proc = _run_subprocess(val_cmd, timeout=timeout)
+        if not _proc_ok(val_proc, "'agy plugin validate' failed."):
+            return 1
+        inst_proc = _run_subprocess([agy_bin, "plugin", "install", src_str], timeout=timeout)
+        if not _proc_ok(inst_proc, "'agy plugin install' failed."):
+            return 1
+    except subprocess.TimeoutExpired as exc:
+        return _err(f"'agy' command timed out after {exc.timeout or timeout}s.")
     print(f"[OK]    Installed {display} via 'agy plugin install'.")
     if spec.has_executable_manifest and os.name == "nt" and not has_real_python3():
         print("[NOTE]  Windows without real 'python3' detected; run validate.py --fix-python-cmd on installed copy.")
     return 0
 
 
-def uninstall_plugin(spec: InstallSpec, target_dir: Optional[Union[str, Path]], *, method: str = "copy", dry_run: bool = False) -> int:
+def uninstall_plugin(
+    spec: InstallSpec,
+    target_dir: Optional[Union[str, Path]],
+    *,
+    method: str = "copy",
+    dry_run: bool = False,
+    timeout: float = AGY_SUBPROCESS_TIMEOUT_S,
+) -> int:
     """Safely uninstall plugin without touching centralized $GRAVITY_HOME data."""
     display = spec.display_name or spec.plugin_name
     if method == "agy":
@@ -454,7 +501,11 @@ def uninstall_plugin(spec: InstallSpec, target_dir: Optional[Union[str, Path]], 
             return _err("'agy' CLI was not found on PATH.")
         if dry_run:
             return print(f"[DRY-RUN] {agy_bin} plugin uninstall {spec.plugin_name}") or 0
-        if not _proc_ok(_run_subprocess([agy_bin, "plugin", "uninstall", spec.plugin_name]), "'agy plugin uninstall' failed."):
+        try:
+            uninst_proc = _run_subprocess([agy_bin, "plugin", "uninstall", spec.plugin_name], timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            return _err(f"'agy plugin uninstall' timed out after {exc.timeout or timeout}s.")
+        if not _proc_ok(uninst_proc, "'agy plugin uninstall' failed."):
             return 1
         return print(f"[OK]    Uninstalled {display} via 'agy plugin uninstall'.") or 0
     if target_dir is None:
