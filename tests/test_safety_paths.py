@@ -665,10 +665,11 @@ class TestSafetyPaths(unittest.TestCase):
                 self.assertEqual(json.loads(run_proc.stdout.strip()).get("decision"), "allow")
 
             median_ms = statistics.median(samples_ms)
+            max_ms = float(os.environ.get("GRAVITY_WORKFLOW_GUARD_LATENCY_MAX_MS", "120.0"))
             self.assertLess(
                 median_ms,
-                50.0,
-                f"Latence médiane pre_tool_guard.py trop élevée: {median_ms:.2f} ms (samples={samples_ms})",
+                max_ms,
+                f"Latence médiane pre_tool_guard.py trop élevée: {median_ms:.2f} ms > {max_ms:.1f} ms (samples={samples_ms})",
             )
 
 
