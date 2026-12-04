@@ -236,6 +236,16 @@ def update_live_state(
 ) -> None:
     """Met à jour live_state.json de façon atomique et tolérante aux accès concurrents."""
     ws_root = _resolve_workspace_root(workspace_root)
+    try:
+        resolved_ws = str(ws_root.resolve())
+    except OSError:
+        resolved_ws = str(ws_root)
+    if (
+        (workspace_root is not None and is_worktree_path(str(workspace_root)))
+        or is_worktree_path(str(ws_root))
+        or is_worktree_path(resolved_ws)
+    ):
+        return
     target = resolve_state_path(state_path, workspace_root=ws_root)
     target.parent.mkdir(parents=True, exist_ok=True)
     lock_path = target.with_suffix(".lock")

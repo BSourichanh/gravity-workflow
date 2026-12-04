@@ -29,6 +29,15 @@ def record_live_event(
     if decision not in ("deny", "ask", "force_ask"):
         return
     try:
+        from _shared.transcript_reader import is_worktree_path  # type: ignore[import-not-found]
+
+        try:
+            resolved_ws = str(workspace_root.resolve())
+        except OSError:
+            resolved_ws = str(workspace_root)
+        if is_worktree_path(str(workspace_root)) or is_worktree_path(resolved_ws):
+            return
+
         from state_writer import update_live_state  # type: ignore[import-not-found]
 
         event_payload: dict[str, object] = {

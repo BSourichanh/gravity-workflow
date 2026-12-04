@@ -324,11 +324,13 @@ class TestDashboardProviderSPI1(unittest.TestCase):
         for p in (wt_gravity, wt_dot, normal_ws):
             p.mkdir(parents=True)
 
-        # 1. _register_active_workspace ignore tout worktree sans écrire live_workspaces.json
+        # 1. _register_active_workspace et update_live_state ignorent tout worktree sans créer live_workspaces.json ni workspaces/<wt>
         state_writer.update_live_state(stage="testing", workspace_root=wt_gravity)
         state_writer.update_live_state(stage="testing", workspace_root=wt_dot)
         reg_file = self._wf_home / "live_workspaces.json"
         self.assertFalse(reg_file.exists())
+        self.assertFalse((self._wf_home / "workspaces" / state_writer.workspace_slug_hash(wt_gravity)).exists())
+        self.assertFalse((self._wf_home / "workspaces" / state_writer.workspace_slug_hash(wt_dot)).exists())
 
         # Un workspace normal est bien enregistré
         state_writer.update_live_state(stage="planning", progress="1/3", workspace_root=normal_ws)
@@ -357,6 +359,7 @@ class TestDashboardProviderSPI1(unittest.TestCase):
         reg_file.unlink()
         for wt_path in (wt_gravity, wt_dot):
             wt_dir = self._wf_home / "workspaces" / state_writer.workspace_slug_hash(wt_path)
+            wt_dir.mkdir(parents=True, exist_ok=True)
             (wt_dir / "profile.json").write_text(
                 json.dumps({"workspace": str(wt_path), "current_level": "deep"}),
                 encoding="utf-8",

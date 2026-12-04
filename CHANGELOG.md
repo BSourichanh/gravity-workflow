@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Déclaration de `"context_pack"` dans `WORKFLOW_LOCAL_MODULES` (`plugin_validator.py`).
 
 ### Fixed
+- **`TASK-AUD-07` — Durcissement `P0` `printenv`/globs harnais & isolation worktrees (`plugin/hooks/policy/evaluator.py`, `plugin/hooks/policy/shell_parser.py`, `plugin/hooks/policy/paths.py`, `plugin/hooks/pre_tool_guard.py`, `plugin/observability/state_writer.py`, `tests/test_safety_paths.py`, `tests/test_hooks_runtime.py`, `tests/test_sidecar_widget.py`):**
+  - Refus inconditionnel de `inner_head == "printenv"` sous `xargs` dans `evaluator.py::_check_segment_inline_or_wrapper` (conservé `< 750` L) et déballage des wrappers `exec`, `nice`, `timeout` (avec durée) et `stdbuf` dans `shell_parser.py::_extract_command_head_args_rich`.
+  - Résolution du plus long préfixe sans glob `*`/`?` dans `paths.py::_resolve_candidate_path` avec correspondance segment par segment pour bloquer `.../*`, `.../hooks/*` et `.../hooks.jso?` sans faux positif sur les globs ordinaires.
+  - Court-circuit `is_worktree_path` dans `pre_tool_guard.py::record_live_event` et `state_writer.py::update_live_state` pour éviter toute création de `workspaces/<wt>/live_state.json` en `git worktree`.
 - **`TASK-WF-07` — Tolérance aux jetons tilde non résolvables dans `plugin/hooks/policy/paths.py` (`plugin/hooks/policy/paths.py`, `tests/test_safety_paths.py`, `docs/safety-and-hooks.md`):**
   - Extraction du helper `_resolve_candidate_path()` utilisant `os.path.expanduser()` avec capture `(OSError, ValueError, RuntimeError)` pour `_is_active_plugin_protected_path()` et `_is_active_plugin_root_path()`, supprimant les `RuntimeError`/`force_ask` intempestifs sur des jetons comme `~10.1` ou `~80-250` dans les commandes `python`/`python3` ou littéraux AST tout en préservant le blocage `deny` sur `~/` et les traversals `~10.1/../../...`.
   - Ajout des tests unitaires et bout-en-bout (`pre_tool_guard.py`) dans `tests/test_safety_paths.py` et mise à jour de `docs/safety-and-hooks.md`.

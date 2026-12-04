@@ -598,6 +598,7 @@ class TestHooksRuntime(WorkflowEnvTestCase):
             )
             self.assertEqual(proc_guard_wt.returncode, 0, proc_guard_wt.stderr)
             self.assertEqual(json.loads(proc_guard_wt.stdout.strip())["decision"], "deny")
+            self.assertFalse((wf_home_guard / "workspaces").exists())
             self.assertFalse((wf_home_guard / "live_workspaces.json").exists())
 
             # 2. Transcript sur disque non-Gravity (ou /gravity consultatif) -> no-op (0 écriture)
@@ -655,6 +656,63 @@ class TestHooksRuntime(WorkflowEnvTestCase):
                 self.assertEqual(proc_brain_ok.returncode, 0, proc_brain_ok.stderr)
                 self.assertEqual(proc_brain_ok.stdout.strip(), "{}")
                 self.assertTrue(state_writer.resolve_runs_log_path(ws_brain_ok).is_file())
+            finally:
+                if prev_wf_env is None:
+                    os.environ.pop("GRAVITY_WORKFLOW_HOME", None)
+                else:
+                    os.environ["GRAVITY_WORKFLOW_HOME"] = prev_wf_env
+
+    def test_pre_tool_guard_worktree_never_creates_workspaces_dir(self) -> None:
+        import pre_tool_guard  # noqa: E402
+
+        guard = PLUGIN_ROOT / "hooks/pre_tool_guard.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wf_home = base / "wf_home_wt"
+            wt_gravity = base / "gravity-worktrees" / "gravity-workflow-1-aud07"
+            wt_dot = base / "repo" / ".worktrees" / "feat-1"
+            normal_ws = base / "normal_repo"
+            for p in (wt_gravity, wt_dot, normal_ws):
+                p.mkdir(parents=True)
+
+            env = dict(os.environ)
+            env["GRAVITY_WORKFLOW_HOME"] = str(wf_home)
+            for k in ("GRAVITY_WORKFLOW_SKIP_REGISTRY", "GRAVITY_WORKFLOW_STATE_PATH", "GRAVITY_WORKFLOW_REGISTRY_PATH"):
+                env.pop(k, None)
+
+            for wt_ws in (wt_gravity, wt_dot):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(guard)],
+                    input=json.dumps(
+                        {
+                            "cwd": str(wt_ws),
+                            "conversationId": "conv-wt-guard",
+                            "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --force"}},
+                        }
+                    ),
+                    text=True,
+                    encoding="utf-8",
+                    capture_output=True,
+                    cwd=str(base),
+                    env=env,
+                    timeout=5,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(json.loads(proc.stdout.strip())["decision"], "deny")
+
+            self.assertFalse((wf_home / "workspaces").exists())
+            self.assertFalse((wf_home / "live_workspaces.json").exists())
+
+            prev_wf_env = os.environ.get("GRAVITY_WORKFLOW_HOME")
+            os.environ["GRAVITY_WORKFLOW_HOME"] = str(wf_home)
+            try:
+                pre_tool_guard.record_live_event("deny", "run_command", "blocked", wt_gravity, "conv-wt-direct")
+                state_writer.update_live_state(guard_status="ON", workspace_root=wt_dot, event={"type": "GUARD"})
+                self.assertFalse((wf_home / "workspaces").exists())
+
+                pre_tool_guard.record_live_event("deny", "run_command", "blocked", normal_ws, "conv-norm")
+                self.assertTrue((wf_home / "workspaces" / state_writer.workspace_slug_hash(normal_ws) / "live_state.json").is_file())
             finally:
                 if prev_wf_env is None:
                     os.environ.pop("GRAVITY_WORKFLOW_HOME", None)

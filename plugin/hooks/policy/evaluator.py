@@ -101,6 +101,10 @@ def _try_decode_ps_encoded_command(b64_token: str) -> Optional[str]:
     return None
 
 
+_XARGS_OPT_VALUE_FLAGS = frozenset({"-i", "-l", "-e", "--eof", "--replace", "--max-lines"})
+_XARGS_REQ_SHORT = frozenset({"n", "P", "s", "L", "d", "a", "E", "I", "R"})
+
+
 def _extract_xargs_inner_command(args: List[str]) -> str:
     """Extrait la commande interne passée à `xargs` en sautant les options `xargs`."""
     from .shell_parser import _argv_to_shell_cmd
@@ -114,14 +118,22 @@ def _extract_xargs_inner_command(args: List[str]) -> str:
             break
         if not tok.startswith("-") or tok == "-":
             break
-        if tok in XARGS_VALUE_OPTS:
+        if tok in _XARGS_OPT_VALUE_FLAGS:
+            i += 1
+            continue
+        if tok in XARGS_VALUE_OPTS or tok == "-R":
             i += 2
             continue
         if any(tok.startswith(opt + "=") for opt in XARGS_VALUE_OPTS if opt.startswith("--")):
             i += 1
             continue
-        if len(tok) > 2 and tok[:2] in {"-I", "-i", "-L", "-l", "-n", "-P", "-s", "-d", "-E", "-e", "-a"}:
-            i += 1
+        if (
+            not tok.startswith("--")
+            and len(tok) > 2
+            and tok[-1] in _XARGS_REQ_SHORT
+            and all(ch not in _XARGS_REQ_SHORT and ch not in {"i", "l", "e"} for ch in tok[1:-1])
+        ):
+            i += 2
             continue
         i += 1
     if i >= n:
@@ -227,16 +239,11 @@ def _check_segment_inline_or_wrapper(
             from .python_ast import inspect_inline_python_code
 
             for code in payloads:
-                py_dec, py_reason = inspect_inline_python_code(
-                    code, ws_root=ws_root, _depth=_depth
-                )
+                py_dec, py_reason = inspect_inline_python_code(code, ws_root=ws_root, _depth=_depth)
                 if py_dec == "deny":
                     return py_reason or "Code Python inline (`-c`) bloqué.", None
             if wrapped_in_sudo:
-                return (
-                    None,
-                    "Exécution de code Python inline (`-c`) sous `sudo` : validation humaine requise.",
-                )
+                return None, "Exécution de code Python inline (`-c`) sous `sudo` : validation humaine requise."
             return None, None
 
         if kind in ("node", "perl", "ruby"):
@@ -257,17 +264,12 @@ def _check_segment_inline_or_wrapper(
                     deny_reason, _ = _evaluate_shell_command(decoded, ws_root, _depth=_depth + 1)
                     if deny_reason:
                         return deny_reason, None
-            return (
-                None,
-                "Sous-shell PowerShell encodé (`-EncodedCommand`) détecté : validation humaine requise.",
-            )
+            return None, "Sous-shell PowerShell encodé (`-EncodedCommand`) détecté : validation humaine requise."
 
         first_ask: Optional[str] = None
         for inner_cmd in payloads:
             if inner_cmd and _depth < MAX_SUBSHELL_DEPTH:
-                deny_reason, ask_reason = _evaluate_shell_command(
-                    inner_cmd, ws_root, _depth=_depth + 1
-                )
+                deny_reason, ask_reason = _evaluate_shell_command(inner_cmd, ws_root, _depth=_depth + 1)
                 if deny_reason:
                     return deny_reason, None
                 if ask_reason and first_ask is None:
@@ -281,19 +283,21 @@ def _check_segment_inline_or_wrapper(
         from .shell_parser import extract_command_head_and_args
 
         inner_cmd = _extract_xargs_inner_command(args)
-        if inner_cmd and _depth < MAX_SUBSHELL_DEPTH:
-            deny_reason, ask_reason = _evaluate_shell_command(
-                inner_cmd, ws_root, _depth=_depth + 1
-            )
-            if deny_reason:
-                return deny_reason, None
+        if inner_cmd:
             inner_head, inner_args = extract_command_head_and_args(inner_cmd)
-            if _is_rm_rf_without_targets(inner_head, inner_args):
+            if inner_head == "printenv":
                 return (
+                    "Affichage global des variables d'environnement via `xargs printenv` bloqué "
+                    "(variables d'affichage autorisees via: printenv DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR).",
                     None,
-                    "Suppression récursive dynamique via `xargs rm -rf` détectée : validation humaine requise.",
                 )
-            return None, ask_reason
+            if _depth < MAX_SUBSHELL_DEPTH:
+                deny_reason, ask_reason = _evaluate_shell_command(inner_cmd, ws_root, _depth=_depth + 1)
+                if deny_reason:
+                    return deny_reason, None
+                if _is_rm_rf_without_targets(inner_head, inner_args):
+                    return None, "Suppression récursive dynamique via `xargs rm -rf` détectée : validation humaine requise."
+                return None, ask_reason
         return None, None
 
     if head == "find":
@@ -315,10 +319,7 @@ def _check_segment_inline_or_wrapper(
             deny_reason, _ = _evaluate_shell_command(inner_cmd, ws_root, _depth=_depth + 1)
             if deny_reason:
                 return deny_reason, None
-        return (
-            None,
-            "Évaluation PowerShell dynamique (`iex`/`Invoke-Expression`) détectée : validation humaine requise.",
-        )
+        return None, "Évaluation PowerShell dynamique (`iex`/`Invoke-Expression`) détectée : validation humaine requise."
 
     return None, None
 
@@ -539,9 +540,7 @@ def _evaluate_shell_command(
                     b_head, b_rich, _ = _extract_command_head_args_rich(before_hs)
                     b_interp = _get_stdin_interpreter_kind(b_head, b_rich)
                     if b_interp is not None:
-                        hs_deny, hs_ask = _inspect_stdin_payload(
-                            b_interp, hs_payload, ws_root=ws_root, _depth=_depth
-                        )
+                        hs_deny, hs_ask = _inspect_stdin_payload(b_interp, hs_payload, ws_root=ws_root, _depth=_depth)
                         if hs_deny:
                             return hs_deny, None
                         if hs_ask and first_ask is None:
@@ -721,10 +720,7 @@ def evaluate_tool_call(
                         return verdict
                     pending_ask = verdict[1]
             else:
-                pending_ask = (
-                    f"Script `run_workflow` introuvable pour inspection statique ({script_path}) : "
-                    "validation humaine requise."
-                )
+                pending_ask = f"Script `run_workflow` introuvable pour inspection statique ({script_path}) : validation humaine requise."
 
         inline_script = first_str_arg(args, ("Script", "script"))
         if inline_script:

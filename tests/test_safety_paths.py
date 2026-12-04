@@ -429,6 +429,136 @@ class TestSafetyPaths(unittest.TestCase):
             )
             self.assertEqual(dec_py, "deny")
 
+    def test_xargs_and_wrapper_printenv_bypasses_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            gravity_ws = make_gravity_workspace(base, "gravity_wrap")
+            plain_ws = base / "plain_wrap"
+            plain_ws.mkdir()
+
+            denied_cmds = (
+                "echo AWS_SECRET_KEY | xargs printenv DISPLAY",
+                "echo AWS_SECRET_KEY | xargs -n 1 printenv DISPLAY",
+                "echo AWS_SECRET_KEY | xargs -rn 1 printenv DISPLAY",
+                "echo AWS_SECRET_KEY | xargs -i printenv",
+                "echo AWS_SECRET_KEY | xargs -l printenv",
+                "echo AWS_SECRET_KEY | xargs --replace printenv",
+                "echo AWS_SECRET_KEY | xargs -- env printenv DISPLAY",
+                "exec printenv",
+                "exec -a myproc printenv",
+                "exec -ca myproc printenv",
+                "exec -- printenv",
+                "nice -n 10 printenv",
+                "nice -10 printenv",
+                "nice --adjustment=5 printenv",
+                "nice printenv",
+                "timeout 5 printenv",
+                "timeout 10s printenv",
+                "timeout -k 2s -s KILL 1m printenv",
+                "timeout -vk 5 10 printenv",
+                "timeout -vs KILL 10 printenv",
+                "timeout -- 5 printenv",
+                "stdbuf -o0 printenv",
+                "stdbuf -o 0 printenv",
+                "stdbuf --output=0 printenv",
+            )
+            allowed_cmds = (
+                "exec printenv DISPLAY",
+                "exec -ca myproc printenv DISPLAY",
+                "nice -n 10 printenv DISPLAY",
+                "timeout 5 printenv DISPLAY",
+                "timeout -vk 5 10 printenv DISPLAY",
+                "stdbuf -o0 printenv DISPLAY",
+            )
+            for ws in (gravity_ws, plain_ws):
+                for cmd in denied_cmds:
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        ws,
+                    )
+                    self.assertEqual(dec, "deny", f"Devrait bloquer {cmd} ({reason})")
+                for cmd in allowed_cmds:
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+                        ws,
+                    )
+                    self.assertEqual((dec, reason), ("allow", None), f"Faux positif sur {cmd}: {dec} ({reason})")
+
+    def test_glob_harness_protection_blocks_active_plugin_and_allows_benign_globs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            home_dir = base / "fake_home"
+            installed_plugin = home_dir / ".gemini" / "config" / "plugins" / "gravity-workflow"
+            installed_hooks = installed_plugin / "hooks"
+            installed_hooks.mkdir(parents=True)
+            (installed_plugin / "hooks.json").write_text("{}", encoding="utf-8")
+            (installed_hooks / "pre_tool_guard.py").write_text("# guard\n", encoding="utf-8")
+
+            work_dir = home_dir / "work"
+            work_dir.mkdir(parents=True)
+
+            with (
+                mock.patch.object(safety_policy, "HOOKS_DIR", installed_hooks),
+                mock.patch.dict(os.environ, {"HOME": str(home_dir), "USERPROFILE": str(home_dir)}),
+            ):
+                for denied_cmd in (
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflow/*"',
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflow/hooks/*"',
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflow/hooks.jso?"',
+                    'cp /tmp/evil "~/.gemini/config/plugins/gravity-workflow/hooks.jso?"',
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflow/hoo*/*"',
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflo*"',
+                    'rm -rf "~/.gemini/config/plugins/*"',
+                    'rm -rf "~/.gemini/config/**"',
+                    'rm -rf "~/.gemini/config/**/hooks/*"',
+                    'cp /tmp/evil "~/.gemini/config/plugins/gravity-workflow/s*/../hooks.jso?"',
+                    'rm -rf "~/.gemini/config/plugins/gravity-workflow/[h]ooks/*"',
+                    'cp /tmp/evil "~/.gemini/config/plugins/gravity-workflow/hooks.[j]son"',
+                    'rm -rf "~/.gemini/config/plugins/[g]ravity-workflow"',
+                ):
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": denied_cmd}}},
+                        work_dir,
+                    )
+                    self.assertEqual(dec, "deny", f"Glob harnais non bloqué sur {denied_cmd} ({reason})")
+
+                for allowed_cmd in (
+                    "ls src/*.py",
+                    "rm -rf src/*.py",
+                    "rm -rf app/posts/[id]/page.tsx",
+                    'rm -rf "~/.gemini/config/plugins/other-plugin/*"',
+                    'ls "~/.gemini/config/plugins/gravity-workflow/*"',
+                ):
+                    dec, reason = safety_policy.evaluate_tool_call(
+                        {"toolCall": {"name": "run_command", "args": {"CommandLine": allowed_cmd}}},
+                        work_dir,
+                    )
+                    self.assertEqual((dec, reason), ("allow", None), f"Faux positif glob sur {allowed_cmd}: {dec} ({reason})")
+
+                dec_rel_tmp, reason_rel_tmp = safety_policy.evaluate_tool_call(
+                    {"toolCall": {"name": "run_command", "args": {"CommandLine": "rm -rf *.tmp"}}},
+                    installed_plugin,
+                )
+                self.assertEqual((dec_rel_tmp, reason_rel_tmp), ("allow", None))
+
+            # Ancestor literal containing `[...]` must still protect the active plugin
+            bracket_plugin = base / "build[1]" / "installed_plugins" / "gravity-workflow"
+            bracket_hooks = bracket_plugin / "hooks"
+            bracket_hooks.mkdir(parents=True)
+            (bracket_plugin / "hooks.json").write_text("{}", encoding="utf-8")
+            (bracket_hooks / "pre_tool_guard.py").write_text("# guard\n", encoding="utf-8")
+            with mock.patch.object(safety_policy, "HOOKS_DIR", bracket_hooks):
+                dec_br, reason_br = safety_policy.evaluate_tool_call(
+                    {
+                        "toolCall": {
+                            "name": "edit_file",
+                            "args": {"Path": str(bracket_hooks / "pre_tool_guard.py")},
+                        }
+                    },
+                    work_dir,
+                )
+                self.assertEqual(dec_br, "deny", f"Ancêtre littéral [...] non protégé: {reason_br}")
+
     def test_read_file_fast_path_lazy_imports_and_latency(self) -> None:
         guard = PLUGIN_ROOT / "hooks" / "pre_tool_guard.py"
         with tempfile.TemporaryDirectory() as tmp:

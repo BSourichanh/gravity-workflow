@@ -406,10 +406,32 @@ def _normalize_cmd_name(tok: str) -> str:
     return head
 
 
+_EXEC_VALUE_OPTS = frozenset({"-a"})
+_NICE_VALUE_OPTS = frozenset({"-n", "--adjustment"})
+_TIMEOUT_VALUE_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+_STDBUF_VALUE_OPTS = frozenset({"-i", "-o", "-e", "--input", "--output", "--error"})
+_TIMEOUT_DURATION_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?|\.\d+)[smhd]?$|^inf(?:inity)?$", re.IGNORECASE
+)
+_EXEC_BUNDLED_VALUE_RE = re.compile(r"^-[cl]+a$")
+_TIMEOUT_BUNDLED_VALUE_RE = re.compile(r"^-[a-z]*[ks]$")
+
+
+def _is_wrapper_value_opt(norm: str, opt: str, v_opts: frozenset[str]) -> bool:
+    """Retourne True si `opt` consomme le token suivant comme valeur pour `norm`."""
+    if opt in v_opts:
+        return True
+    if norm == "exec" and _EXEC_BUNDLED_VALUE_RE.match(opt):
+        return True
+    if norm == "timeout" and len(opt) > 2 and opt[1] not in ("k", "s") and _TIMEOUT_BUNDLED_VALUE_RE.match(opt):
+        return True
+    return False
+
+
 def _extract_command_head_args_rich(
     segment: str,
 ) -> Tuple[str, List[Tuple[str, List[Tuple[str, str]], bool]], bool]:
-    """Extrait `(tete, rich_args, wrapped_in_sudo)` en déballant `VAR=val`, `&`, `sudo`, `env`, `nohup`, `time`, `command`."""
+    """Extrait `(tete, rich_args, wrapped_in_sudo)` en déballant `VAR=val`, `&`, `sudo`, `env`, `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `stdbuf`."""
     rich_tokens = _tokenize_shell_segment_rich(segment)
     if not rich_tokens:
         return "", [], False
@@ -464,6 +486,51 @@ def _extract_command_head_args_rich(
                 idx = j
                 continue
             break
+        if norm in ("exec", "nice", "stdbuf"):
+            v_opts = (
+                _EXEC_VALUE_OPTS
+                if norm == "exec"
+                else (_NICE_VALUE_OPTS if norm == "nice" else _STDBUF_VALUE_OPTS)
+            )
+            j = idx + 1
+            while j < n:
+                opt = tokens[j]
+                if opt == "--":
+                    j += 1
+                    break
+                if _is_wrapper_value_opt(norm, opt, v_opts):
+                    j += 2
+                    continue
+                if opt.startswith("-") and len(opt) > 1:
+                    j += 1
+                    continue
+                break
+            if j < n:
+                idx = j
+                continue
+            break
+        if norm == "timeout":
+            j = idx + 1
+            while j < n:
+                opt = tokens[j]
+                if opt == "--":
+                    j += 1
+                    break
+                if _is_wrapper_value_opt(norm, opt, _TIMEOUT_VALUE_OPTS):
+                    j += 2
+                    continue
+                if opt.startswith("-") and len(opt) > 1:
+                    j += 1
+                    continue
+                break
+            if j < n and _TIMEOUT_DURATION_RE.match(tokens[j]):
+                j += 1
+            if j < n and tokens[j] == "--":
+                j += 1
+            if j < n:
+                idx = j
+                continue
+            break
         if norm == "sudo":
             wrapped_in_sudo = True
             j = idx + 1
@@ -513,7 +580,7 @@ def _extract_command_head_args_rich(
 
 
 def extract_command_head_and_args(segment: str) -> Tuple[str, List[str]]:
-    """Extrait `(tete_normalisee, args)` en déballant `VAR=val`, `&`, `sudo`, `env`, `nohup`, `time`, `command`."""
+    """Extrait `(tete_normalisee, args)` en déballant `VAR=val`, `&`, `sudo`, `env`, `nohup`, `time`, `command`, `exec`, `nice`, `timeout`, `stdbuf`."""
     head, rich_args, _ = _extract_command_head_args_rich(segment)
     return head, [tok for tok, _, _ in rich_args]
 
